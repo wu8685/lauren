@@ -130,6 +130,7 @@ func (a *app) cmdInit(args []string) int {
 		Defaults: Defaults{
 			Environment: *env, ReleaseStage: *release, ArtifactLevel: *level, IntegrationBranch: *branch,
 			PromoteThreshold: 2, CheckTimeoutSeconds: defaultCheckTimeoutSeconds, RedGate: "required",
+			DeliveryStaleSeconds: defaultDeliveryStaleSeconds,
 		},
 		Checks: []CheckSpec{}, Requirements: []Requirement{},
 	}
@@ -180,7 +181,7 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|red|plan|evidence")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|delivery|red|plan|evidence")
 	}
 	switch args[0] {
 	case "create":
@@ -219,6 +220,8 @@ func (a *app) cmdChange(args []string) int {
 		return a.changeAC(args[1:])
 	case "env":
 		return a.changeEnv(args[1:])
+	case "delivery":
+		return a.changeDelivery(args[1:])
 	case "red":
 		return a.changeRed(args[1:])
 	case "plan":
@@ -451,6 +454,134 @@ func (a *app) changeEnv(args []string) int {
 		}
 		ch.History = append(ch.History, Event{At: ev.At, Kind: "env", Message: msg})
 		return ExitOK, a.payload(root, "change env record", ch, proj, fp)
+	})
+}
+
+func (a *app) changeDelivery(args []string) int {
+	if len(args) == 0 {
+		return a.fail(ExitUsage, "用法：lauren change delivery import|waive")
+	}
+	switch args[0] {
+	case "import":
+		return a.deliveryImport(args[1:])
+	case "waive":
+		return a.deliveryWaive(args[1:])
+	default:
+		return a.fail(ExitUsage, "未知 delivery 子命令 "+args[0])
+	}
+}
+
+// deliveryManifestFile 解析导入的交付一致性清单文件。
+func deliveryManifestFile(path string) (deliveryInput, error) {
+	var in deliveryInput
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return in, err
+	}
+	if len(b) > 256*1024 {
+		return in, fmt.Errorf("交付一致性清单超过 256KB")
+	}
+	if err := json.Unmarshal(b, &in); err != nil {
+		return in, fmt.Errorf("交付一致性清单不是 JSON：%w", err)
+	}
+	return in, nil
+}
+
+// deliveryImport 记录一份外部工具读回的交付状态。Lauren 不执行 merge、
+// push、部署或通知；清单的来源只是声明，不会被标成已验证。
+func (a *app) deliveryImport(args []string) int {
+	fs := flag.NewFlagSet("delivery import", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	file := fs.String("file", "", "")
+	source := fs.String("source", "", "self、declared 或 external")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*file) == "" || !validSourceKind(*source) {
+		return a.fail(ExitUsage, "需要 --file 和 --source self|declared|external。来源只是声明，不会被标成已验证")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	rel, err := reportPathOK(proj, *file)
+	if err != nil {
+		return a.fail(ExitUsage, "交付一致性清单"+strings.TrimPrefix(err.Error(), "报告"))
+	}
+	in, err := deliveryManifestFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以导入交付一致性清单"), nil
+		}
+		m, err := validateDeliveryManifest(root, rel, proj, ch, fp, in)
+		if err != nil {
+			return a.fail(ExitGate, err.Error()), nil
+		}
+		m.SourceKind = *source
+		m.SourceVerified = false
+		ch.Delivery = append(ch.Delivery, m)
+		ch.History = append(ch.History, Event{At: m.ImportedAt, Kind: "delivery-import",
+			Message: m.Path + " 候选 " + m.CandidateHead + "（来源声明 " + *source + "，身份未验证）"})
+		return ExitOK, a.payload(root, "change delivery import", ch, proj, fp)
+	})
+}
+
+// deliveryWaive 显式豁免一条未解决的阻断限制。豁免必须有来源、原因和范围，
+// 绑当时的候选指纹和 validation generation；任一变化后不再生效。
+func (a *app) deliveryWaive(args []string) int {
+	fs := flag.NewFlagSet("delivery waive", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	limitation := fs.String("limitation", "", "")
+	reason := fs.String("reason", "", "")
+	source := fs.String("source", "", "")
+	scope := fs.String("scope", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*limitation) == "" || strings.TrimSpace(*reason) == "" || strings.TrimSpace(*source) == "" || strings.TrimSpace(*scope) == "" {
+		return a.fail(ExitUsage, "豁免需要 --limitation、--reason、--source 和 --scope，不能默默放行")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以豁免交付限制"), nil
+		}
+		if fp.Kind != "ok" {
+			return a.fail(ExitGate, fp.Note), nil
+		}
+		m := ch.latestDelivery()
+		if m == nil {
+			return a.fail(ExitGate, "还没有导入交付一致性清单，没有可豁免的限制"), nil
+		}
+		var lim *DeliveryLimitation
+		for i := range m.Limitations {
+			if m.Limitations[i].ID == strings.TrimSpace(*limitation) {
+				lim = &m.Limitations[i]
+			}
+		}
+		if lim == nil {
+			return a.fail(ExitUsage, "最新清单里没有限制 "+*limitation), nil
+		}
+		if !lim.Blocking || lim.Resolved {
+			return a.fail(ExitGate, "只能豁免未解决的阻断限制。非阻断限制是警告，已解决的限制不再需要豁免"), nil
+		}
+		w := DeliveryWaiver{
+			ID: newID("dw-"), Limitation: lim.ID, Reason: strings.TrimSpace(*reason),
+			Source: strings.TrimSpace(*source), Scope: strings.TrimSpace(*scope),
+			Fingerprint: fp.Hash, Generation: ch.EvidenceGeneration, At: time.Now().UTC(),
+		}
+		ch.DeliveryWaivers = append(ch.DeliveryWaivers, w)
+		ch.History = append(ch.History, Event{At: w.At, Kind: "delivery-waive", Message: lim.ID + "：" + w.Reason})
+		return ExitOK, a.payload(root, "change delivery waive", ch, proj, fp)
 	})
 }
 
@@ -944,6 +1075,11 @@ func (a *app) changeAccept(args []string) int {
 			}
 			if len(refused) > 0 {
 				return a.fail(ExitGate, "高风险验收条件 "+strings.Join(refused, "、")+" 缺行为证据或独立 QA，不能显式接受交付。补齐证据，或 change ac waive 记录豁免"), nil
+			}
+			// 交付一致性：已导入清单时，候选不一致、读回过期或未豁免的阻断限制
+			// 不能显式接受交付；问题按对象点名，指出需要刷新的具体对象。
+			if bad := ch.deliveryGate(root, proj, fp, time.Now().UTC()); len(bad) > 0 {
+				return a.fail(ExitGate, "交付一致性检查未通过："+strings.Join(bad, "；")), nil
 			}
 			acc.BindKind = BindWorktree
 			acc.Fingerprint = fp.Hash
@@ -1720,6 +1856,7 @@ type statusPayload struct {
 	Problems        []problemView     `json:"problems,omitempty"`
 	Reports         []reportView      `json:"reports,omitempty"`
 	EnvEvidence     []envEvidenceView `json:"env_evidence,omitempty"`
+	Delivery        *deliveryView     `json:"delivery,omitempty"`
 	Next            []string          `json:"next,omitempty"`
 	PlanPending     *PlanProposal     `json:"plan_pending,omitempty"`
 	ACCoverage      []acView          `json:"ac_coverage,omitempty"`
@@ -1878,6 +2015,7 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 		}}, p.EnvEvidence...)
 	}
 	p.Red = &redState{Required: proj.redRequired(), Recorded: ch.redRecorded()}
+	p.Delivery = ch.buildDeliveryView(root, proj, fp, time.Now().UTC())
 	if ch.RedSkip != nil && strings.TrimSpace(ch.RedSkip.Reason) != "" {
 		p.Red.Skipped = true
 		p.Red.SkipReason = ch.RedSkip.Reason
@@ -2177,6 +2315,55 @@ func writeHuman(w io.Writer, p statusPayload) {
 			if ev.Note != "" {
 				fmt.Fprintf(w, "    %s\n", ev.Note)
 			}
+		}
+	}
+	if p.Delivery != nil {
+		dv := p.Delivery
+		fmt.Fprintln(w, "交付一致性清单（来源只是声明，读回有有效期）:")
+		fmt.Fprintf(w, "  候选=%s 读回时间=%s 新鲜=%t 一致=%t 来源声明=%s 已验证=%t\n",
+			dv.CandidateHead, dv.ReadAt.Format(time.RFC3339), dv.Fresh, dv.Consistent, dv.SourceKind, dv.SourceVerified)
+		if dv.FreshNote != "" {
+			fmt.Fprintf(w, "    %s\n", dv.FreshNote)
+		}
+		if dv.PR != nil {
+			fmt.Fprintf(w, "  PR: %s#%s %s→%s head=%s base=%s 合并性=%s CI=%s reviewer=%s 已合并=%t",
+				dv.PR.Repo, dv.PR.Number, dv.PR.SourceBranch, dv.PR.TargetBranch,
+				dv.PR.HeadSHA, dv.PR.BaseSHA, dv.PR.Mergeable, dv.PR.CI, dv.PR.Reviews, dv.PR.Merged)
+			if dv.PR.MergedSHA != "" {
+				fmt.Fprintf(w, " 合入=%s", dv.PR.MergedSHA)
+			}
+			fmt.Fprintln(w)
+		}
+		for _, dep := range dv.Dependencies {
+			replace := ""
+			if dep.Replace {
+				replace = " 临时replace=是"
+			}
+			fmt.Fprintf(w, "  依赖: %s %s PR=%s release=%s 引用=%s%s\n",
+				dep.ID, dep.Repo, dep.PR, dep.ReleaseTag, dep.ReferencedVersion, replace)
+		}
+		for _, b := range dv.Builds {
+			img := b.ImageDigest
+			if img == "" {
+				img = b.ImageRef
+			}
+			fmt.Fprintf(w, "  构建: %s pipeline=%s 源=%s 镜像=%s 结果=%s\n", b.ID, b.Pipeline, b.SourceCommit, img, b.Result)
+		}
+		for _, d := range dv.Deployments {
+			img := d.ImageDigest
+			if img == "" {
+				img = d.ImageRef
+			}
+			fmt.Fprintf(w, "  部署: %s %s@%s/%s 镜像=%s rollout=%s ready=%t\n",
+				d.ID, d.Environment, d.Cluster, d.Namespace, img, d.RolloutVersion, d.Ready)
+		}
+		for _, lim := range dv.Limitations {
+			fmt.Fprintf(w, "  限制: %s %s 阻断=%t 已解决=%t 已豁免=%t %s\n",
+				lim.ID, lim.Kind, lim.Blocking, lim.Resolved, lim.Waived, lim.Description)
+		}
+		for _, is := range dv.Issues {
+			fmt.Fprintf(w, "  一致性问题: %s %s %s\n", is.Severity, is.Code, is.Object)
+			fmt.Fprintf(w, "    %s\n", is.Detail)
 		}
 	}
 	if len(p.Problems) > 0 {
