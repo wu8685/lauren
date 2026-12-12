@@ -123,5 +123,38 @@ func (c *Change) reportGate(root string, proj Project, req Requirement, spec *Ch
 	if sum != rep.Digest {
 		return "要求 " + req.ID + " 的 QA 报告摘要不一致"
 	}
+	if why := reportACComplete(req, rep); why != "" {
+		return why
+	}
+	return ""
+}
+
+// reportACComplete 要求 QA 报告逐项说明每条验收条件：验证过，或未覆盖并给出原因。
+// 只复述实现方矩阵、漏掉任何一条 AC，都不能算完整验收。
+func reportACComplete(req Requirement, rep *QAReport) string {
+	if len(req.ACs) == 0 {
+		return ""
+	}
+	var missing []string
+	for _, ac := range req.ACs {
+		answered := containsStr(rep.ACVerified, ac.ID)
+		if !answered {
+			for _, gap := range rep.ACUncovered {
+				if gap.ID == ac.ID && strings.TrimSpace(gap.Reason) != "" {
+					answered = true
+				}
+			}
+		}
+		if !answered {
+			missing = append(missing, ac.ID)
+			continue
+		}
+		if rep.ACRevisions[ac.ID] != acRevision(ac) {
+			return "要求 " + req.ID + " 的 QA 报告基于旧版验收条件 " + ac.ID + "，AC 已修订，需要重新逐项说明"
+		}
+	}
+	if len(missing) > 0 {
+		return "要求 " + req.ID + " 的 QA 报告没有逐项说明验收条件 " + strings.Join(missing, "、")
+	}
 	return ""
 }

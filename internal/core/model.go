@@ -90,6 +90,9 @@ type CheckSpec struct {
 	TimeoutSeconds  int64    `json:"timeout_seconds,omitempty"`
 	RequireExecuted bool     `json:"require_executed,omitempty"`
 	Resources       []string `json:"resources,omitempty"`
+	// Covers 声明这项检查的通过可以充当哪些验收条件的行为证据。
+	// 只是结构映射，不证明测试内容真伪；高风险验收条件还要独立 QA。
+	Covers []string `json:"covers,omitempty"`
 }
 
 type Requirement struct {
@@ -100,6 +103,39 @@ type Requirement struct {
 	Check          string `json:"check"`
 	Independent    bool   `json:"independent"`
 	RequiresReport bool   `json:"requires_report,omitempty"`
+	// ACs 是这条要求的验收条件。空列表保持旧行为：只按检查通过和 QA 报告门禁。
+	ACs []AcceptanceCondition `json:"acs,omitempty"`
+}
+
+// AcceptanceCondition 是一条可追踪的验收条件。ID 稳定；内容变化视为语义修订，
+// 体现在 revision 上并按规则使旧证据失效，不能沿用原 ID 伪装成同一要求。
+type AcceptanceCondition struct {
+	ID       string `json:"id"`
+	Behavior string `json:"behavior"`
+	Given    string `json:"given,omitempty"`
+	When     string `json:"when,omitempty"`
+	Then     string `json:"then,omitempty"`
+	Priority string `json:"priority,omitempty"` // 省略等同 normal；high 需要行为证据加独立 QA
+}
+
+// ACGap 是 QA 报告里“逐项说明未覆盖”的一条：哪个验收条件、为什么没有覆盖。
+type ACGap struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+}
+
+// ACWaiver 是对一条验收条件的显式豁免。必须记录原因、来源和范围，
+// 绑定当时的候选指纹、AC 修订和 validation generation；任一变化后不再生效，
+// 不能默默跳过。
+type ACWaiver struct {
+	AC          string    `json:"ac"`
+	Revision    string    `json:"revision"`
+	Reason      string    `json:"reason"`
+	Source      string    `json:"source"`
+	Scope       string    `json:"scope"`
+	Fingerprint string    `json:"fingerprint"`
+	Generation  int       `json:"generation"`
+	At          time.Time `json:"at"`
 }
 
 type Policy struct {
@@ -111,29 +147,31 @@ type Policy struct {
 }
 
 type Change struct {
-	ID                 string          `json:"id"`
-	Goal               string          `json:"goal"`
-	Stage              string          `json:"stage"`
-	Status             string          `json:"status"`
-	Policy             Policy          `json:"policy"`
-	CatalogHash        string          `json:"catalog_hash"`
-	EvidenceGeneration int             `json:"evidence_generation"`
-	Artifacts          []Artifact      `json:"artifacts"`
-	Runs               []CheckRun      `json:"runs"`
-	Reports            []QAReport      `json:"reports,omitempty"`
-	Problems           []Problem       `json:"problems"`
-	Accepts            []Accept        `json:"accepts"`
-	DeclaredVersion    *VersionFact    `json:"declared_version,omitempty"`
-	Merge              *MergeRecord    `json:"merge,omitempty"`
-	ReleaseHold        *ReleaseHold    `json:"release_hold,omitempty"`
-	Block              *BlockInfo      `json:"block,omitempty"`
-	History            []Event         `json:"history"`
-	CreatedAt          time.Time       `json:"created_at"`
-	RedSkip            *RedSkip        `json:"red_skip,omitempty"`
-	Plan               *CheckPlan      `json:"plan,omitempty"`
-	PlanPending        *PlanProposal   `json:"plan_pending,omitempty"`
-	Revisions          []Revision      `json:"revisions,omitempty"`
-	Reuses             []EvidenceReuse `json:"evidence_reuses,omitempty"`
+	ID                 string            `json:"id"`
+	Goal               string            `json:"goal"`
+	Stage              string            `json:"stage"`
+	Status             string            `json:"status"`
+	Policy             Policy            `json:"policy"`
+	CatalogHash        string            `json:"catalog_hash"`
+	EvidenceGeneration int               `json:"evidence_generation"`
+	Artifacts          []Artifact        `json:"artifacts"`
+	Runs               []CheckRun        `json:"runs"`
+	Reports            []QAReport        `json:"reports,omitempty"`
+	ACWaivers          []ACWaiver        `json:"ac_waivers,omitempty"`
+	ACCatalog          map[string]string `json:"ac_catalog,omitempty"`
+	Problems           []Problem         `json:"problems"`
+	Accepts            []Accept          `json:"accepts"`
+	DeclaredVersion    *VersionFact      `json:"declared_version,omitempty"`
+	Merge              *MergeRecord      `json:"merge,omitempty"`
+	ReleaseHold        *ReleaseHold      `json:"release_hold,omitempty"`
+	Block              *BlockInfo        `json:"block,omitempty"`
+	History            []Event           `json:"history"`
+	CreatedAt          time.Time         `json:"created_at"`
+	RedSkip            *RedSkip          `json:"red_skip,omitempty"`
+	Plan               *CheckPlan        `json:"plan,omitempty"`
+	PlanPending        *PlanProposal     `json:"plan_pending,omitempty"`
+	Revisions          []Revision        `json:"revisions,omitempty"`
+	Reuses             []EvidenceReuse   `json:"evidence_reuses,omitempty"`
 }
 
 // Revision 是一次显式的需求/方案修订。历史产物和证据只读保留；
@@ -251,6 +289,13 @@ type QAReport struct {
 	EvidenceGeneration int       `json:"evidence_generation,omitempty"`
 	Subject            string    `json:"subject,omitempty"`
 	At                 time.Time `json:"at"`
+	// ACVerified / ACUncovered 是 QA 对要求里每条验收条件的逐项说明：
+	// 验证过的、以及没覆盖并给出原因的。Added 单列 QA 自主新增的场景。
+	// ACRevisions 记下提交时每条 AC 的修订，AC 内容变化后旧结论失效。
+	ACVerified  []string          `json:"ac_verified,omitempty"`
+	ACUncovered []ACGap           `json:"ac_uncovered,omitempty"`
+	Added       []string          `json:"added_scenarios,omitempty"`
+	ACRevisions map[string]string `json:"ac_revisions,omitempty"`
 }
 
 type Problem struct {
