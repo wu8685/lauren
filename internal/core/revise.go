@@ -12,22 +12,46 @@ import (
 	"time"
 )
 
-// subjectHash 把 QA 报告绑到提交时的需求/方案身份。任一被修订后，
+// subjectHash 把 QA 报告绑到提交时的需求/方案身份。影响证据的修订发生后，
 // 旧报告只能归档，不能充当当前 validation generation 的验收依据。
+// 纯文案修订不改变身份：报告审查的是语义，不是错别字。
 func (c *Change) subjectHash() string {
 	var parts []string
 	for _, st := range []string{StageDemand, StagePlan} {
-		a := c.artifact(st)
-		if a == nil || len(a.Revisions) == 0 {
-			continue
+		if h := c.subjectStageHash(st); h != "" {
+			parts = append(parts, h)
 		}
-		parts = append(parts, a.Revisions[len(a.Revisions)-1].Hash)
 	}
 	if len(parts) == 0 {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+// subjectStageHash 取该阶段用于报告身份绑定的产物 hash：最近一次影响证据的
+// 修订之后、或首次纯文案修订之前的产物 hash。纯文案修订虽然也会产生新的产物
+// revision，但不参与身份绑定。
+func (c *Change) subjectStageHash(stage string) string {
+	a := c.artifact(stage)
+	if a == nil || len(a.Revisions) == 0 {
+		return ""
+	}
+	h := a.Revisions[len(a.Revisions)-1].Hash
+	for i := len(c.Revisions) - 1; i >= 0; i-- {
+		rev := c.Revisions[i]
+		if rev.Stage != stage {
+			continue
+		}
+		if rev.Impact != ImpactCopy {
+			if rev.Hash != "" {
+				return rev.Hash
+			}
+			return h
+		}
+		h = rev.Supersedes
+	}
+	return h
 }
 
 func (c *Change) latestRevision() *Revision {
@@ -255,6 +279,14 @@ func (a *app) changeRevise(args []string) int {
 		if containsStr(badInvalid, name) {
 			return a.fail(ExitUsage, "证据 "+name+" 不能既作废又可复用")
 		}
+		if containsStr(retained, name) {
+			return a.fail(ExitUsage, "证据 "+name+" 不能既保留又可复用")
+		}
+	}
+	for _, name := range retained {
+		if containsStr(badInvalid, name) {
+			return a.fail(ExitUsage, "证据 "+name+" 不能既作废又保留")
+		}
 	}
 	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
 		if ch.Status != StatusActive {
@@ -331,7 +363,10 @@ func (a *app) changeEvidence(args []string) int {
 	if !*owner {
 		return a.fail(ExitUsage, "复用证据需要 --owner-confirmed。agent 不得自己加上这个参数，要请所有者执行")
 	}
-	root, _ := a.projectRoot()
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
 	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
 		if ch.Status != StatusActive {
 			return a.fail(ExitGate, "只有进行中的变更可以复用证据"), nil

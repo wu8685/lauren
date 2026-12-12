@@ -407,6 +407,8 @@ func TestReviseValidation(t *testing.T) {
 		{"纯文案没有处置", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "copy", "--reason", "x", "--invalidate", "unit"}, "纯文案"},
 		{"处置要指向真证据", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "implementation", "--reason", "x", "--trigger", "y", "--reuse", "nope"}, "不存在"},
 		{"作废和复用互斥", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "implementation", "--reason", "x", "--trigger", "y", "--invalidate", "unit", "--reuse", "unit"}, "不能既作废又可复用"},
+		{"作废和保留互斥", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "implementation", "--reason", "x", "--trigger", "y", "--invalidate", "unit", "--retain", "unit"}, "不能既作废又保留"},
+		{"保留和复用互斥", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "implementation", "--reason", "x", "--trigger", "y", "--retain", "unit", "--reuse", "unit"}, "不能既保留又可复用"},
 		{"名单不能重复", []string{"change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json", "--impact", "implementation", "--reason", "x", "--trigger", "y", "--invalidate", "unit", "--invalidate", "unit"}, "重复"},
 	}
 	for _, tc := range cases {
@@ -435,6 +437,140 @@ func TestReviseValidation(t *testing.T) {
 	_, m, errb = runAt(t, empty, "change", "evidence", "reuse", "--name", "unit", "--analysis", "x", "--owner-confirmed")
 	if !strings.Contains(errText(m, errb), "修订记录") {
 		t.Fatalf("没有修订不能复用: %s", errText(m, errb))
+	}
+}
+
+// subjectStageHash 的边界：没有产物时没有身份；旧数据里修订缺 Hash 时回退到
+// 已知的最近产物 hash。
+func TestSubjectStageHashEdges(t *testing.T) {
+	c := &Change{}
+	if c.subjectStageHash(StagePlan) != "" {
+		t.Fatal("没有产物时不应有身份")
+	}
+	c.Artifacts = []Artifact{{Stage: StagePlan, Revisions: []ArtifactRev{{Hash: "h1"}, {Hash: "h2"}}}}
+	if got := c.subjectStageHash(StagePlan); got != "h2" {
+		t.Fatalf("没有修订时用最新产物 hash: %s", got)
+	}
+	c.Revisions = []Revision{{Stage: StagePlan, Impact: ImpactImplementation, Supersedes: "h1"}}
+	if got := c.subjectStageHash(StagePlan); got != "h2" {
+		t.Fatalf("旧数据缺 Hash 时回退到最新产物 hash: %s", got)
+	}
+	c.Revisions = append(c.Revisions, Revision{Stage: StagePlan, Impact: ImpactCopy, Supersedes: "h2", Hash: "h3"})
+	c.Artifacts[0].Revisions = append(c.Artifacts[0].Revisions, ArtifactRev{Hash: "h3"})
+	if got := c.subjectStageHash(StagePlan); got != "h2" {
+		t.Fatalf("纯文案修订不改变身份: %s", got)
+	}
+	c.Revisions = append(c.Revisions, Revision{Stage: StageDemand, Impact: ImpactCopy, Supersedes: "x", Hash: "y"})
+	if got := c.subjectStageHash(StagePlan); got != "h2" {
+		t.Fatalf("其他阶段的修订不影响本阶段身份: %s", got)
+	}
+}
+
+// 纯文案修订 + requires_report：报告绑定的需求/方案身份不因错别字修订改变，
+// 修订前提交的 QA 报告继续有效，不需要重交。
+func TestReviseCopyKeepsReport(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "lauren.project.json"), `{
+	  "schema": 1,
+	  "environments": ["development", "integration", "staging", "production"],
+	  "defaults": {"environment": "development", "release_stage": "excluded", "artifact_level": "standard", "integration_branch": "main", "reports_dir": ".lauren/reports", "red_gate": "off"},
+	  "checks": [
+	    {"name": "unit", "layer": "unit", "gate": "self_verification", "argv": ["./checks/unit.sh"], "required": true},
+	    {"name": "interact", "layer": "interaction", "gate": "acceptance", "argv": ["./checks/interact.sh"], "required": true, "environments": ["integration"]}
+	  ],
+	  "requirements": [{"id": "click", "claim": "保存", "min_layer": "interaction", "required": true, "check": "interact", "independent": true, "requires_report": true}]
+	}`)
+	writeFile(t, filepath.Join(dir, "checks", "unit.sh"), "#!/bin/sh\nexit 0\n")
+	writeFile(t, filepath.Join(dir, "checks", "interact.sh"), "#!/bin/sh\nexit 0\n")
+	writeFile(t, filepath.Join(dir, "artifacts", "demand.json"), `{"goal":"g","acceptance":["a"],"baseline":"b"}`)
+	writeFile(t, filepath.Join(dir, "artifacts", "plan.json"), `{"approach":"a","risks":"r","prechecks":["p"]}`)
+	writeFile(t, filepath.Join(dir, "artifacts", "plan-v2.json"), `{"approach":"a（修正错别字）","risks":"r","prechecks":["p"]}`)
+	writeFile(t, filepath.Join(dir, "artifacts", "impl.json"), `{"summary":"s"}`)
+	writeFile(t, filepath.Join(dir, "artifacts", "accept.json"), `{"summary":"a"}`)
+	gitInit(t, dir)
+	must(t, dir, ExitOK, "change", "create", "--goal", "文案修订")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/demand.json")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+	must(t, dir, ExitOK, "check", "--name", "unit")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/accept.json")
+	must(t, dir, ExitOK, "check", "--name", "interact", "--environment", "integration")
+	writeFile(t, filepath.Join(dir, ".lauren", "reports", "qa.txt"), "first\n")
+	must(t, dir, ExitOK, "change", "report", "submit", "--requirement", "click", "--file", ".lauren/reports/qa.txt", "--source", "external", "--environment", "integration")
+	must(t, dir, ExitOK, "change", "accept", "--what", "delivery", "--source", "human", "--reason", "接受", "--scope", "fixture")
+
+	// 只做纯文案修订：报告必须保持新鲜，验收门禁不被卡。
+	must(t, dir, ExitOK, "change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json",
+		"--impact", "copy", "--reason", "修正错别字")
+	st := must(t, dir, ExitOK, "status")
+	rep := st["reports"].([]any)[0].(map[string]any)
+	if rep["fresh"] != true {
+		t.Fatalf("纯文案修订不能让 QA 报告失效: %#v", rep)
+	}
+	if factsOf(t, st)["delivery_accepted"] != true {
+		t.Fatal("纯文案修订不能作废交付接受")
+	}
+	if must(t, dir, ExitOK, "change", "advance")["stage"] != StageRetro {
+		t.Fatal("纯文案修订后应能直接交付")
+	}
+
+	// 需求侧的纯文案修订同样不动报告身份。
+	dir2 := t.TempDir()
+	writeFile(t, filepath.Join(dir2, "lauren.project.json"), `{
+	  "schema": 1,
+	  "environments": ["development", "integration", "staging", "production"],
+	  "defaults": {"environment": "development", "release_stage": "excluded", "artifact_level": "standard", "integration_branch": "main", "reports_dir": ".lauren/reports", "red_gate": "off"},
+	  "checks": [
+	    {"name": "unit", "layer": "unit", "gate": "self_verification", "argv": ["./checks/unit.sh"], "required": true},
+	    {"name": "interact", "layer": "interaction", "gate": "acceptance", "argv": ["./checks/interact.sh"], "required": true, "environments": ["integration"]}
+	  ],
+	  "requirements": [{"id": "click", "claim": "保存", "min_layer": "interaction", "required": true, "check": "interact", "independent": true, "requires_report": true}]
+	}`)
+	writeFile(t, filepath.Join(dir2, "checks", "unit.sh"), "#!/bin/sh\nexit 0\n")
+	writeFile(t, filepath.Join(dir2, "checks", "interact.sh"), "#!/bin/sh\nexit 0\n")
+	writeFile(t, filepath.Join(dir2, "artifacts", "demand.json"), `{"goal":"g","acceptance":["a"],"baseline":"b"}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "demand-v2.json"), `{"goal":"g（润色）","acceptance":["a"],"baseline":"b"}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "plan.json"), `{"approach":"a","risks":"r","prechecks":["p"]}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "plan-v2.json"), `{"approach":"a2","risks":"r","prechecks":["p"]}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "plan-v3.json"), `{"approach":"a3","risks":"r","prechecks":["p"]}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "impl.json"), `{"summary":"s"}`)
+	writeFile(t, filepath.Join(dir2, "artifacts", "accept.json"), `{"summary":"a"}`)
+	gitInit(t, dir2)
+	must(t, dir2, ExitOK, "change", "create", "--goal", "身份连续性")
+	must(t, dir2, ExitOK, "change", "submit", "--artifact", "artifacts/demand.json")
+	must(t, dir2, ExitOK, "change", "advance")
+	must(t, dir2, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	must(t, dir2, ExitOK, "change", "advance")
+	must(t, dir2, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+	must(t, dir2, ExitOK, "check", "--name", "unit")
+	must(t, dir2, ExitOK, "change", "advance")
+	must(t, dir2, ExitOK, "change", "submit", "--artifact", "artifacts/accept.json")
+	must(t, dir2, ExitOK, "check", "--name", "interact", "--environment", "integration")
+
+	// 非纯文案修订改变身份后按新身份重交报告，随后的纯文案修订不能再次推翻它。
+	must(t, dir2, ExitOK, "change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v2.json",
+		"--impact", "implementation", "--reason", "实现细节", "--trigger", "评审意见")
+	must(t, dir2, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+	must(t, dir2, ExitOK, "check", "--name", "unit")
+	must(t, dir2, ExitOK, "change", "advance")
+	must(t, dir2, ExitOK, "check", "--name", "interact", "--environment", "integration")
+	writeFile(t, filepath.Join(dir2, ".lauren", "reports", "qa.txt"), "first\n")
+	must(t, dir2, ExitOK, "change", "report", "submit", "--requirement", "click", "--file", ".lauren/reports/qa.txt", "--source", "external", "--environment", "integration")
+	must(t, dir2, ExitOK, "change", "accept", "--what", "delivery", "--source", "human", "--reason", "复验", "--scope", "fixture")
+	must(t, dir2, ExitOK, "change", "revise", "--stage", StagePlan, "--artifact", "artifacts/plan-v3.json",
+		"--impact", "copy", "--reason", "润色措辞")
+	must(t, dir2, ExitOK, "change", "revise", "--stage", StageDemand, "--artifact", "artifacts/demand-v2.json",
+		"--impact", "copy", "--reason", "需求文档润色")
+	st = must(t, dir2, ExitOK, "status")
+	rep = st["reports"].([]any)[0].(map[string]any)
+	if rep["fresh"] != true {
+		t.Fatalf("非纯文案修订后的连续纯文案修订不能让报告再次失效: %#v", rep)
+	}
+	if must(t, dir2, ExitOK, "change", "advance")["stage"] != StageRetro {
+		t.Fatal("纯文案修订后应能直接交付")
 	}
 }
 
