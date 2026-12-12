@@ -80,7 +80,7 @@ func (c *Change) effective(run CheckRun, fp Fingerprint) string {
 		if c.Merge == nil || c.Merge.Withdrawn || c.Merge.SHA != run.IntegrationSHA || c.Merge.Branch != run.IntegrationBranch {
 			return "stale"
 		}
-		if run.EvidenceGeneration != c.EvidenceGeneration {
+		if run.EvidenceGeneration != c.EvidenceGeneration && !c.runReused(run.ID) {
 			return "stale"
 		}
 		if resourceDriftReason(run) != "" {
@@ -91,7 +91,10 @@ func (c *Change) effective(run CheckRun, fp Fingerprint) string {
 	if run.CandidateKind != "ok" {
 		return "blocked"
 	}
-	if run.EvidenceGeneration != c.EvidenceGeneration || fp.Kind != "ok" || run.Fingerprint != fp.Hash {
+	if fp.Kind != "ok" || run.Fingerprint != fp.Hash {
+		return "stale"
+	}
+	if run.EvidenceGeneration != c.EvidenceGeneration && !c.runReused(run.ID) {
 		return "stale"
 	}
 	if resourceDriftReason(run) != "" {
@@ -292,8 +295,14 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 	case StageDemand:
 		return StagePlan, nil
 	case StagePlan:
+		if why := c.revisionBarrier(StagePlan); why != "" {
+			return "", []string{why}
+		}
 		return StageBuild, nil
 	case StageBuild:
+		if why := c.revisionBarrier(StageBuild); why != "" {
+			return "", []string{why}
+		}
 		if fp.Kind != "ok" {
 			return "", []string{fp.Note}
 		}
@@ -550,6 +559,9 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 	if c.Stage == StageRetro {
 		n = append(n, "记录问题处置")
 	}
-	n = append(n, "修订 policy", "阻塞", "取消")
+	if len(c.pendingReusable()) > 0 {
+		n = append(n, "复核并复用修订声明的可复用证据")
+	}
+	n = append(n, "修订需求或方案", "修订 policy", "阻塞", "取消")
 	return n
 }

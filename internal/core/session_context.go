@@ -273,7 +273,7 @@ func sessionGuidance(ready, linkGap bool, ch *Change, proj Project, next []strin
 
 func humanDecision(n string) bool {
 	switch n {
-	case "恢复", "记录交付接受", "记录合入集成分支", "记录发布声明", "人确认后释放共享环境占用", "阻塞", "取消", "修订 policy":
+	case "恢复", "记录交付接受", "记录合入集成分支", "记录发布声明", "人确认后释放共享环境占用", "阻塞", "取消", "修订 policy", "修订需求或方案", "复核并复用修订声明的可复用证据":
 		return true
 	default:
 		return false

@@ -180,13 +180,17 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|red|plan")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|red|plan|evidence")
 	}
 	switch args[0] {
 	case "create":
 		return a.changeCreate(args[1:])
 	case "submit":
 		return a.changeSubmit(args[1:])
+	case "revise":
+		return a.changeRevise(args[1:])
+	case "evidence":
+		return a.changeEvidence(args[1:])
 	case "advance":
 		return a.changeAdvance(args[1:])
 	case "rollback":
@@ -282,6 +286,7 @@ func (a *app) changeReport(args []string) int {
 		ch.Reports = append(ch.Reports, QAReport{
 			ID: newID("q-"), Requirement: req.ID, Path: rel, Digest: sum, Environment: env,
 			Fingerprint: fp.Hash, SourceKind: *source, SourceVerified: false, At: time.Now().UTC(),
+			EvidenceGeneration: ch.EvidenceGeneration, Subject: ch.subjectHash(),
 		})
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "report", Message: req.ID + " " + rel + " " + *source})
 		return ExitOK, a.payload(root, "change report submit", ch, proj, fp)
@@ -572,6 +577,9 @@ func (a *app) changeSubmit(args []string) int {
 		}
 		if stageIndex(st) > stageIndex(ch.Stage) {
 			return a.fail(ExitGate, "不能提交还没走到的阶段"), nil
+		}
+		if (st == StageDemand || st == StagePlan) && ch.artifact(st) != nil && stageIndex(st) < stageIndex(ch.Stage) {
+			return a.fail(ExitGate, "「"+st+"」已经走过，直接重交会绕过修订记录。用 change revise 显式修订，记录原因、触发问题、影响策略和证据处置"), nil
 		}
 		if err := validateArtifact(st, ch.Policy.ArtifactLevel, m); err != nil {
 			return a.fail(ExitGate, err.Error()), nil
@@ -1434,6 +1442,32 @@ type redState struct {
 	SkipReason string `json:"skip_reason,omitempty"`
 }
 
+type revisionView struct {
+	Revision            int       `json:"revision"`
+	Stage               string    `json:"stage"`
+	Impact              string    `json:"impact"`
+	Reason              string    `json:"reason"`
+	Trigger             string    `json:"trigger,omitempty"`
+	Supersedes          string    `json:"supersedes"`
+	RequirementsChanged []string  `json:"requirements_changed,omitempty"`
+	InvariantsChanged   []string  `json:"design_invariants_changed,omitempty"`
+	Invalidated         []string  `json:"invalidated,omitempty"`
+	RetainedAsHistory   []string  `json:"retained_as_history,omitempty"`
+	ReusableAfterReview []string  `json:"reusable_after_review,omitempty"`
+	PendingReuse        []string  `json:"pending_reuse,omitempty"`
+	Generation          int       `json:"generation"`
+	At                  time.Time `json:"at"`
+}
+
+type reuseView struct {
+	Name       string    `json:"name"`
+	Analysis   string    `json:"analysis"`
+	Revision   int       `json:"revision"`
+	Generation int       `json:"generation"`
+	Runs       int       `json:"runs"`
+	At         time.Time `json:"at"`
+}
+
 type facts struct {
 	ResultsRecorded  bool `json:"results_recorded"`
 	DeliveryAccepted bool `json:"delivery_accepted"`
@@ -1464,6 +1498,9 @@ type statusPayload struct {
 	DeclaredVersion *VersionFact   `json:"declared_version,omitempty"`
 	ToolVersion     *VersionFact   `json:"tool_version,omitempty"`
 	Facts           *facts         `json:"facts,omitempty"`
+	Generation      int            `json:"generation"`
+	Revision        *revisionView  `json:"revision,omitempty"`
+	Reuses          []reuseView    `json:"evidence_reuses,omitempty"`
 	Red             *redState      `json:"red,omitempty"`
 	Checks          []checkView    `json:"checks,omitempty"`
 	Problems        []problemView  `json:"problems,omitempty"`
@@ -1481,9 +1518,25 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 		OK: true, Command: cmd, ID: ch.ID, Goal: ch.Goal, Stage: ch.Stage, Status: ch.Status,
 		Policy: &ch.Policy, Candidate: fp, Merge: ch.Merge, DeclaredVersion: ch.DeclaredVersion,
 		Next: nextActions(root, ch, proj, fp, libsFor(root, ch)), PlanPending: ch.PlanPending,
-		Trust:     trustNote,
-		Workspace: workspaceViewOf(root),
-		PlanView:  describePlan(root, ch, proj, fp),
+		Generation: ch.EvidenceGeneration,
+		Trust:      trustNote,
+		Workspace:  workspaceViewOf(root),
+		PlanView:   describePlan(root, ch, proj, fp),
+	}
+	if rev := ch.latestRevision(); rev != nil {
+		p.Revision = &revisionView{
+			Revision: rev.Revision, Stage: rev.Stage, Impact: rev.Impact, Reason: rev.Reason,
+			Trigger: rev.Trigger, Supersedes: rev.Supersedes, RequirementsChanged: rev.RequirementsChanged,
+			InvariantsChanged: rev.InvariantsChanged, Invalidated: rev.Invalidated,
+			RetainedAsHistory: rev.RetainedAsHistory, ReusableAfterReview: rev.ReusableAfterReview,
+			PendingReuse: ch.pendingReusable(), Generation: rev.Generation, At: rev.At,
+		}
+	}
+	for _, ru := range ch.Reuses {
+		p.Reuses = append(p.Reuses, reuseView{
+			Name: ru.Name, Analysis: ru.Analysis, Revision: ru.Revision,
+			Generation: ru.Generation, Runs: len(ru.Runs), At: ru.At,
+		})
 	}
 	if ch.Block != nil && ch.Status == StatusBlocked {
 		p.Block = ch.Block.Reason
@@ -1751,7 +1804,25 @@ func writeHuman(w io.Writer, p statusPayload) {
 		}
 		return
 	}
-	fmt.Fprintf(w, "变更: %s\n目标: %s\n阶段: %s\n状态: %s\n", p.ID, p.Goal, p.Stage, p.Status)
+	fmt.Fprintf(w, "变更: %s\n目标: %s\n阶段: %s\n状态: %s\n验证代次: %d\n", p.ID, p.Goal, p.Stage, p.Status, p.Generation)
+	if p.Revision != nil {
+		fmt.Fprintf(w, "最近修订: revision %d 修订「%s」影响=%s 原因=%s\n", p.Revision.Revision, p.Revision.Stage, p.Revision.Impact, p.Revision.Reason)
+		if p.Revision.Trigger != "" {
+			fmt.Fprintf(w, "  触发问题: %s\n", p.Revision.Trigger)
+		}
+		if len(p.Revision.Invalidated) > 0 {
+			fmt.Fprintf(w, "  已作废: %s\n", strings.Join(p.Revision.Invalidated, "、"))
+		}
+		if len(p.Revision.RetainedAsHistory) > 0 {
+			fmt.Fprintf(w, "  只作审计: %s\n", strings.Join(p.Revision.RetainedAsHistory, "、"))
+		}
+		if len(p.Revision.PendingReuse) > 0 {
+			fmt.Fprintf(w, "  待复核复用: %s（需要影响分析和所有者确认）\n", strings.Join(p.Revision.PendingReuse, "、"))
+		}
+	}
+	for _, ru := range p.Reuses {
+		fmt.Fprintf(w, "  已复用: %s → generation %d（依据：%s）\n", ru.Name, ru.Generation, ru.Analysis)
+	}
 	if p.Policy != nil {
 		fmt.Fprintf(w, "环境: %s\n发布阶段: %s\n产物级别: %s\n集成意图: %s\n集成分支: %s\n",
 			p.Policy.Environment, p.Policy.ReleaseStage, p.Policy.ArtifactLevel, p.Policy.IntegrationIntent, p.Policy.IntegrationBranch)
