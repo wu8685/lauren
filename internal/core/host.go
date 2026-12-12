@@ -16,7 +16,7 @@ import (
 const (
 	hostHookTimeout = 5
 	hostRunNote     = "本次只把纯文本写到 stdout。Claude Code 和 Codex 的 SessionStart 会把这段 stdout 加进会话。没有启动这两个宿主，所以 host_injected 仍是 false。"
-	hostPlanNote    = "用户级配置，只授权当前 Git 仓库。不改项目文件，不自动初始化、推进或跑检查。不写 Codex 的 config.toml，也不把 hooks 写进插件清单。Codex 的非托管钩子要在 /hooks 里信任后才会运行。配置文件写好不等于宿主已经注入。"
+	hostPlanNote    = "用户级配置，只授权当前 Git 仓库。不改项目文件，不自动初始化、推进或跑检查。不写 Codex 的 config.toml，也不把 hooks 写进插件清单。Codex 的非托管钩子要在启动时的 Hooks need review 里信任后才会运行，且 codex exec 不执行 SessionStart 钩子。配置文件写好不等于宿主已经注入。"
 )
 
 var hostRunTimeout = 4 * time.Second
