@@ -24,8 +24,10 @@ func (c *Change) syncCatalog(proj Project) {
 		c.invalidateEvidence()
 		c.History = append(c.History, Event{At: time.Now().UTC(), Kind: "catalog", Message: "checks、requirements 或检查超时变了，已有证据作废"})
 		// AC 的修订、删除和新增单独留痕：同一 ID 内容变了不能伪装成同一要求。
+		// 失效走的仍是与 change revise 同一个 EvidenceGeneration 时钟，不另起一套。
 		if c.ACCatalog != nil {
 			if msg := acRevisionDiff(c.ACCatalog, next); msg != "" {
+				msg += fmt.Sprintf("（generation %d）", c.EvidenceGeneration)
 				c.History = append(c.History, Event{At: time.Now().UTC(), Kind: "ac-revision", Message: msg})
 			}
 		}

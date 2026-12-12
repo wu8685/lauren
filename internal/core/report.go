@@ -92,6 +92,23 @@ func (c *Change) describeReport(root string, proj Project, rep QAReport, fp Fing
 	return note == "", note
 }
 
+// reportRevisionGate 核对报告的需求/方案身份：属于修订前的 validation generation
+// 或修订前的需求/方案内容时，报告只作归档。所有者明确授权的复用（evidence reuse）
+// 可以跨越这一层；缺这两个字段的旧报告按修订前规则评估，历史证据不被破坏。
+// 要求级门禁和 AC 逐项结论共用这一条规则，不各建一套。
+func (c *Change) reportRevisionGate(rep *QAReport) string {
+	if c.reportReused(rep.Requirement) {
+		return ""
+	}
+	if rep.EvidenceGeneration != 0 && rep.EvidenceGeneration != c.EvidenceGeneration {
+		return "要求 " + rep.Requirement + " 的 QA 报告属于修订前的 validation generation，只作归档"
+	}
+	if subject := c.subjectHash(); rep.Subject != "" && subject != "" && rep.Subject != subject {
+		return "要求 " + rep.Requirement + " 的 QA 报告针对修订前的需求或方案，只作归档"
+	}
+	return ""
+}
+
 func (c *Change) reportGate(root string, proj Project, req Requirement, spec *CheckSpec, fp Fingerprint) string {
 	if !req.RequiresReport {
 		return ""
@@ -100,11 +117,8 @@ func (c *Change) reportGate(root string, proj Project, req Requirement, spec *Ch
 	if rep == nil {
 		return "要求 " + req.ID + " 需要 QA 报告，还没有提交"
 	}
-	if rep.EvidenceGeneration != 0 && rep.EvidenceGeneration != c.EvidenceGeneration && !c.reportReused(req.ID) {
-		return "要求 " + req.ID + " 的 QA 报告属于修订前的 validation generation，只作归档"
-	}
-	if subject := c.subjectHash(); rep.Subject != "" && subject != "" && rep.Subject != subject && !c.reportReused(req.ID) {
-		return "要求 " + req.ID + " 的 QA 报告针对修订前的需求或方案，只作归档"
+	if why := c.reportRevisionGate(rep); why != "" {
+		return why
 	}
 	if fp.Kind != "ok" || rep.Fingerprint != fp.Hash {
 		return "要求 " + req.ID + " 的 QA 报告不属于当前候选"
