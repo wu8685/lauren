@@ -404,6 +404,11 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 			if pb.Disposition == "" || strings.TrimSpace(pb.Reason) == "" {
 				bad = append(bad, "问题 "+pb.ID+" 还没有处置去向和理由")
 			}
+			// 复盘必须回答“哪个环节本可最早发现、为什么现有检查没拦住”，
+			// 不能只记录修复 diff。rejected 说明不是缺陷，免于分析。
+			if pb.Disposition != "rejected" && (pb.EscapePoint == "" || strings.TrimSpace(pb.EscapeWhy) == "" || strings.TrimSpace(pb.RootCause) == "") {
+				bad = append(bad, "问题 "+pb.ID+" 还没有根因和逃逸点分析。用 change problem analyze 记录技术根因、逃逸点分类和为什么现有检查没发现")
+			}
 		}
 		for _, pb := range c.Problems {
 			if pb.Disposition == "" || strings.TrimSpace(pb.Reason) == "" {
@@ -587,6 +592,11 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 	}
 	if c.Stage == StageRetro {
 		n = append(n, "记录问题处置")
+		for _, pb := range libs {
+			if pb != nil && pb.seenIn(c.ID) && pb.Disposition != "rejected" && (pb.EscapePoint == "" || pb.EscapeWhy == "") {
+				n = append(n, "补齐问题 "+pb.ID+" 的根因与逃逸点分析（change problem analyze）")
+			}
+		}
 	}
 	if len(c.pendingReusable()) > 0 {
 		n = append(n, "复核并复用修订声明的可复用证据")

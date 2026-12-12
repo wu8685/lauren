@@ -29,6 +29,23 @@ replay_red() {
   "$BIN" check --name unit
 }
 
+expect_fail_with() {
+  # expect_fail_with <文本> <命令...>：命令必须失败，且错误里要点名这段文本。
+  text=$1; shift
+  set +e
+  out=$("$@" 2>&1)
+  code=$?
+  set -e
+  if [ "$code" -eq 0 ]; then
+    echo "shelf demo: 预期失败但成功了: $*" >&2
+    exit 1
+  fi
+  case "$out" in
+    *"$text"*) ;;
+    *) echo "shelf demo: 失败但没有点名 $text: $out" >&2; exit 1 ;;
+  esac
+}
+
 "$BIN" change create --goal "空选择时走明确失败路径"
 "$BIN" change submit --artifact artifacts/demand.json
 "$BIN" change advance
@@ -60,7 +77,11 @@ assert pb["count"] == 1 and pb["status"] == "open", pb
 proj = json.loads((root / "lauren.project.json").read_text())
 assert all(c["name"] != "empty-selection" for c in proj["checks"])
 PY
+PID=$("$BIN" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["problems"][0]["id"])')
 "$BIN" change submit --artifact artifacts/retro.json
+# 复盘不能只有处置去向：没有根因和逃逸点分析，不能关闭。
+expect_fail_with 逃逸点 "$BIN" change advance
+"$BIN" change problem analyze --problem "$PID" --root-cause "旧逻辑对空选择直接返回成功" --escape test_gap --escape-why "单元测试没有覆盖空选择路径"
 "$BIN" change advance
 "$BIN" change create --goal "同一问题再次出现" --release-stage excluded
 "$BIN" change submit --artifact artifacts/demand.json
@@ -89,6 +110,8 @@ assert [c["name"] for c in proj["checks"]] == ["static", "unit", "interact", "ve
 assert any(r["check"] == "unit" and r["claim"] == "空选择静默成功" for r in proj["requirements"])
 assert not (root / "checks" / "promoted").exists()
 PY
+PID=$("$BIN" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["problems"][0]["id"])')
+"$BIN" change problem analyze --problem "$PID" --root-cause "同一分支再次漏掉" --escape test_gap --escape-why "上一轮只记了问题，检查覆盖没变"
 "$BIN" change submit --artifact artifacts/retro.json
 "$BIN" change advance
 "$BIN" status
