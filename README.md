@@ -41,3 +41,5 @@ bash examples/shelf/run-demo.sh
 ```
 
 这是虚构的小例子，会走完六步，并演示问题库：第一次出现只记下来，第二次才登记到已有检查。登记不等于已经验证防住。示例不写 `red_gate`，所以 Red 按缺省打开。脚本会先重放一次带 `behavior_fail` 的失败，再跑通过的 `unit`，然后才能离开实现与自验。
+
+第二个例子演示非生产环境验证证据：`bash examples/env-validation/run-demo.sh`。它走一遍真实集群发现 Replace 取消卡死、修复后同场景复验的链。环境证据的结构和门禁见 [docs/v0.1.md](docs/v0.1.md)。

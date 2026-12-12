@@ -1,0 +1,1 @@
+{"goal":"Replace 取消不能永久全停","acceptance":["取消后工作负载恢复 Ready"],"baseline":"QA 在真实集群发现取消卡死"}

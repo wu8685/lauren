@@ -40,6 +40,16 @@ const (
 
 	BindWorktree    = "worktree"
 	BindIntegration = "integration"
+
+	// 环境验证证据的结果与清理状态。environment_blocked 是环境限制，
+	// 和验证失败分开；清理被阻断不能得出"场景及清理全部完成"的结论。
+	EnvResultPass    = "pass"
+	EnvResultFail    = "fail"
+	EnvResultBlocked = "environment_blocked"
+
+	CleanupCompleted   = "completed"
+	CleanupNotRequired = "not_required"
+	CleanupBlocked     = "blocked"
 )
 
 var StageOrder = []string{StageDemand, StagePlan, StageBuild, StageAccept, StageRelease, StageRetro}
@@ -105,6 +115,9 @@ type Requirement struct {
 	RequiresReport bool   `json:"requires_report,omitempty"`
 	// ACs 是这条要求的验收条件。空列表保持旧行为：只按检查通过和 QA 报告门禁。
 	ACs []AcceptanceCondition `json:"acs,omitempty"`
+	// EnvScenarios 声明这条验收还要求真实环境验证：每个场景要有
+	// 仍有效的 pass 环境证据。空列表表示不要求。
+	EnvScenarios []string `json:"env_scenarios,omitempty"`
 }
 
 // AcceptanceCondition 是一条可追踪的验收条件。ID 稳定；内容变化视为语义修订，
@@ -157,6 +170,7 @@ type Change struct {
 	Artifacts          []Artifact        `json:"artifacts"`
 	Runs               []CheckRun        `json:"runs"`
 	Reports            []QAReport        `json:"reports,omitempty"`
+	EnvEvidence        []EnvEvidence     `json:"env_evidence,omitempty"`
 	ACWaivers          []ACWaiver        `json:"ac_waivers,omitempty"`
 	ACCatalog          map[string]string `json:"ac_catalog,omitempty"`
 	Problems           []Problem         `json:"problems"`
@@ -296,6 +310,49 @@ type QAReport struct {
 	ACUncovered []ACGap           `json:"ac_uncovered,omitempty"`
 	Added       []string          `json:"added_scenarios,omitempty"`
 	ACRevisions map[string]string `json:"ac_revisions,omitempty"`
+}
+
+// WorkloadVersion 是环境证据里工作负载的精确版本。容器工作负载必须有
+// 镜像 digest（推荐）或 name@sha256:... 的不可变引用；不能只写 build SHA
+// 或"已部署"。Ready 和 RolloutVersion 来自环境读回，不是部署命令的退出码。
+type WorkloadVersion struct {
+	ImageDigest    string `json:"image_digest,omitempty"`
+	ImageRef       string `json:"image_ref,omitempty"`
+	RolloutVersion string `json:"rollout_version,omitempty"`
+	Ready          bool   `json:"ready"`
+}
+
+// EnvEvidence 是一次真实环境验证的结构化证据，独立于生产发布读回。
+// 它绑候选指纹和 validation generation：候选、镜像、目标对象或场景变了，
+// 旧证据不再满足当前验收。Staging/production 不承认这类证据——
+// 那里的读回必须是 release_readback 检查绑精确合入 SHA。
+type EnvEvidence struct {
+	ID                 string          `json:"id"`
+	AcceptanceIDs      []string        `json:"acceptance_ids"`
+	Scenario           string          `json:"scenario"`
+	Environment        string          `json:"environment"`
+	Cluster            string          `json:"cluster"`
+	Namespace          string          `json:"namespace"`
+	ObjectKind         string          `json:"object_kind"`
+	ObjectName         string          `json:"object_name"`
+	Executor           string          `json:"executor"`
+	CandidateHead      string          `json:"candidate_head"`
+	Fingerprint        string          `json:"fingerprint"`
+	Workload           WorkloadVersion `json:"workload"`
+	Actions            []string        `json:"actions"`
+	Observations       []string        `json:"observations"`
+	Unverified         []string        `json:"unverified,omitempty"`
+	ReportPath         string          `json:"report_path"`
+	ReportDigest       string          `json:"report_digest"`
+	Result             string          `json:"result"`
+	Cleanup            string          `json:"cleanup"`
+	TempResources      []string        `json:"temp_resources,omitempty"`
+	FixOf              string          `json:"fix_of,omitempty"`
+	Note               string          `json:"note,omitempty"`
+	SourceKind         string          `json:"source_kind"`
+	SourceVerified     bool            `json:"source_verified"`
+	EvidenceGeneration int             `json:"evidence_generation"`
+	At                 time.Time       `json:"at"`
 }
 
 type Problem struct {

@@ -35,6 +35,10 @@ type LibraryProblem struct {
 	PromotedRequirement string `json:"promoted_requirement,omitempty"`
 	FailRun             string `json:"fail_run,omitempty"`
 	PassRun             string `json:"pass_run,omitempty"`
+	// FailEnv/PassEnv 把真实环境发现的缺陷链到环境证据：
+	// 失败的证据 ID 和修复后复验通过的证据 ID。
+	FailEnv string `json:"fail_env,omitempty"`
+	PassEnv string `json:"pass_env,omitempty"`
 	// RootCause 是技术根因；EscapePoint / EscapeWhy 是流程逃逸点和
 	// “为什么现有检查没有发现”。复盘不能只有修复 diff：没有这两段，
 	// 本轮复盘不能关闭。ACs / Source / Report 把缺陷关联到验收条件、
@@ -228,6 +232,8 @@ func recordProblem(root string, proj *Project, ch *Change, in problemInput, fp F
 		pb.VerifiedFixed = false
 		pb.FailRun = ""
 		pb.PassRun = ""
+		pb.FailEnv = ""
+		pb.PassEnv = ""
 		if pb.Status != "promoted" {
 			pb.Status = "open"
 		}
@@ -401,6 +407,9 @@ func libsFor(root string, ch *Change) []*LibraryProblem {
 }
 
 func (c *Change) libraryVerified(pb *LibraryProblem, fp Fingerprint) bool {
+	if pb.FailEnv != "" || pb.PassEnv != "" {
+		return c.envVerified(pb, fp)
+	}
 	if pb.FailRun == "" || pb.PassRun == "" {
 		return false
 	}
@@ -611,4 +620,25 @@ func searchProblems(libs []*LibraryProblem, query string) []*LibraryProblem {
 // 验收场景。这是呈现，不是门禁。
 func relatedProblems(libs []*LibraryProblem, goal string) []*LibraryProblem {
 	return searchProblems(libs, goal)
+}
+
+// envVerified 判定环境证据链是否仍证明问题已修复：同一变更里有一条
+// 失败证据和一条更晚、仍有效的通过证据。
+func (c *Change) envVerified(pb *LibraryProblem, fp Fingerprint) bool {
+	if pb.FailEnv == "" || pb.PassEnv == "" {
+		return false
+	}
+	var fail, pass *EnvEvidence
+	for i := range c.EnvEvidence {
+		if c.EnvEvidence[i].ID == pb.FailEnv {
+			fail = &c.EnvEvidence[i]
+		}
+		if c.EnvEvidence[i].ID == pb.PassEnv {
+			pass = &c.EnvEvidence[i]
+		}
+	}
+	if fail == nil || pass == nil || fail.Result != EnvResultFail || !pass.At.After(fail.At) {
+		return false
+	}
+	return c.envEffective(*pass, fp) == EnvResultPass
 }

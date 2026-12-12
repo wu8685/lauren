@@ -182,7 +182,7 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|red|plan|evidence")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|red|plan|evidence")
 	}
 	switch args[0] {
 	case "create":
@@ -219,6 +219,8 @@ func (a *app) cmdChange(args []string) int {
 		return a.changeReport(args[1:])
 	case "ac":
 		return a.changeAC(args[1:])
+	case "env":
+		return a.changeEnv(args[1:])
 	case "red":
 		return a.changeRed(args[1:])
 	case "plan":
@@ -395,6 +397,62 @@ func (a *app) changeAC(args []string) int {
 		})
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "ac-waive", Message: ac.ID + "：" + strings.TrimSpace(*reason)})
 		return ExitOK, a.payload(root, "change ac waive", ch, proj, fp)
+	})
+}
+
+func (a *app) changeEnv(args []string) int {
+	if len(args) == 0 || args[0] != "record" {
+		return a.fail(ExitUsage, "用法：lauren change env record --file <结构化报告.json> --source self|declared|external")
+	}
+	fs := flag.NewFlagSet("env record", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	file := fs.String("file", "", "")
+	source := fs.String("source", "", "self、declared 或 external")
+	if err := fs.Parse(args[1:]); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*file) == "" || !validSourceKind(*source) {
+		return a.fail(ExitUsage, "需要 --file 和 --source self|declared|external。来源只是声明，不会被标成已验证")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	rel, err := reportPathOK(proj, *file)
+	if err != nil {
+		return a.fail(ExitUsage, "结构化报告"+strings.TrimPrefix(err.Error(), "报告"))
+	}
+	in, err := envReportFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以记录环境验证证据"), nil
+		}
+		ev, err := validateEnvReport(root, proj, ch, fp, in)
+		if err != nil {
+			return a.fail(ExitGate, err.Error()), nil
+		}
+		ev.SourceKind = *source
+		ev.SourceVerified = false
+		// 先把 fail/pass 链接进问题库，成功后才把证据追加到变更上。
+		// 反过来会在问题库写盘失败时留下「变更已带证据、问题库缺记录」的部分状态。
+		if err := noteEnvEvidence(root, &proj, ch, ev, fp); err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		ch.EnvEvidence = append(ch.EnvEvidence, ev)
+		msg := ev.Scenario + " " + ev.Environment + " " + ev.Result + "（来源声明 " + *source + "，身份未验证）"
+		if ev.FixOf != "" {
+			msg += "。复验 " + ev.FixOf + " 发现的缺陷"
+		}
+		ch.History = append(ch.History, Event{At: ev.At, Kind: "env", Message: msg})
+		return ExitOK, a.payload(root, "change env record", ch, proj, fp)
 	})
 }
 
@@ -1857,6 +1915,34 @@ type reportView struct {
 	Added          []string `json:"added_scenarios,omitempty"`
 }
 
+type envEvidenceView struct {
+	ID              string    `json:"id"`
+	Scenario        string    `json:"scenario"`
+	AcceptanceIDs   []string  `json:"acceptance_ids"`
+	Environment     string    `json:"environment"`
+	Cluster         string    `json:"cluster"`
+	Namespace       string    `json:"namespace"`
+	Object          string    `json:"object"`
+	ImageDigest     string    `json:"image_digest,omitempty"`
+	ImageRef        string    `json:"image_ref,omitempty"`
+	RolloutVersion  string    `json:"rollout_version,omitempty"`
+	Ready           bool      `json:"ready"`
+	Result          string    `json:"result"`
+	EffectiveStatus string    `json:"effective_status"`
+	Cleanup         string    `json:"cleanup"`
+	TempResources   []string  `json:"temp_resources,omitempty"`
+	Unverified      []string  `json:"unverified,omitempty"`
+	FixOf           string    `json:"fix_of,omitempty"`
+	Note            string    `json:"note,omitempty"`
+	ReportPath      string    `json:"report_path"`
+	ReportFresh     bool      `json:"report_fresh"`
+	CandidateHead   string    `json:"candidate_head"`
+	SourceKind      string    `json:"source_kind"`
+	SourceVerified  bool      `json:"source_verified"`
+	Generation      int       `json:"generation"`
+	At              time.Time `json:"at"`
+}
+
 type problemView struct {
 	ID                  string            `json:"id"`
 	Summary             string            `json:"summary"`
@@ -1931,34 +2017,35 @@ type facts struct {
 }
 
 type statusPayload struct {
-	OK              bool           `json:"ok"`
-	Command         string         `json:"command"`
-	ID              string         `json:"id,omitempty"`
-	Goal            string         `json:"goal,omitempty"`
-	Stage           string         `json:"stage,omitempty"`
-	Status          string         `json:"status,omitempty"`
-	Policy          *Policy        `json:"policy,omitempty"`
-	Block           string         `json:"block,omitempty"`
-	Candidate       Fingerprint    `json:"candidate,omitempty"`
-	Merge           *MergeRecord   `json:"merge,omitempty"`
-	ReleaseHold     bool           `json:"release_hold,omitempty"`
-	DeclaredVersion *VersionFact   `json:"declared_version,omitempty"`
-	ToolVersion     *VersionFact   `json:"tool_version,omitempty"`
-	Facts           *facts         `json:"facts,omitempty"`
-	Generation      int            `json:"generation"`
-	Revision        *revisionView  `json:"revision,omitempty"`
-	Reuses          []reuseView    `json:"evidence_reuses,omitempty"`
-	Red             *redState      `json:"red,omitempty"`
-	Checks          []checkView    `json:"checks,omitempty"`
-	Problems        []problemView  `json:"problems,omitempty"`
-	Reports         []reportView   `json:"reports,omitempty"`
-	Next            []string       `json:"next,omitempty"`
-	PlanPending     *PlanProposal  `json:"plan_pending,omitempty"`
-	ACCoverage      []acView       `json:"ac_coverage,omitempty"`
-	Workspace       *workspaceView `json:"workspace,omitempty"`
-	PlanView        *planView      `json:"plan_view,omitempty"`
-	History         []Event        `json:"history,omitempty"`
-	Trust           string         `json:"trust,omitempty"`
+	OK              bool              `json:"ok"`
+	Command         string            `json:"command"`
+	ID              string            `json:"id,omitempty"`
+	Goal            string            `json:"goal,omitempty"`
+	Stage           string            `json:"stage,omitempty"`
+	Status          string            `json:"status,omitempty"`
+	Policy          *Policy           `json:"policy,omitempty"`
+	Block           string            `json:"block,omitempty"`
+	Candidate       Fingerprint       `json:"candidate,omitempty"`
+	Merge           *MergeRecord      `json:"merge,omitempty"`
+	ReleaseHold     bool              `json:"release_hold,omitempty"`
+	DeclaredVersion *VersionFact      `json:"declared_version,omitempty"`
+	ToolVersion     *VersionFact      `json:"tool_version,omitempty"`
+	Facts           *facts            `json:"facts,omitempty"`
+	Generation      int               `json:"generation"`
+	Revision        *revisionView     `json:"revision,omitempty"`
+	Reuses          []reuseView       `json:"evidence_reuses,omitempty"`
+	Red             *redState         `json:"red,omitempty"`
+	Checks          []checkView       `json:"checks,omitempty"`
+	Problems        []problemView     `json:"problems,omitempty"`
+	Reports         []reportView      `json:"reports,omitempty"`
+	EnvEvidence     []envEvidenceView `json:"env_evidence,omitempty"`
+	Next            []string          `json:"next,omitempty"`
+	PlanPending     *PlanProposal     `json:"plan_pending,omitempty"`
+	ACCoverage      []acView          `json:"ac_coverage,omitempty"`
+	Workspace       *workspaceView    `json:"workspace,omitempty"`
+	PlanView        *planView         `json:"plan_view,omitempty"`
+	History         []Event           `json:"history,omitempty"`
+	Trust           string            `json:"trust,omitempty"`
 }
 
 func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint) statusPayload {
@@ -2078,6 +2165,36 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 			Fresh: fresh, Note: note,
 			ACVerified: rep.ACVerified, ACUncovered: rep.ACUncovered, Added: rep.Added,
 		})
+	}
+	// 环境证据每个（场景、环境）只展示最新一条；更早的留在变更里不展示。
+	envSeen := map[string]bool{}
+	for i := len(ch.EnvEvidence) - 1; i >= 0; i-- {
+		ev := ch.EnvEvidence[i]
+		key := ev.Scenario + "@" + ev.Environment
+		if envSeen[key] {
+			continue
+		}
+		envSeen[key] = true
+		fresh, why := envReportFresh(root, ev)
+		note := ev.Note
+		if !fresh {
+			if note != "" {
+				note += "；"
+			}
+			note += why
+		}
+		p.EnvEvidence = append([]envEvidenceView{{
+			ID: ev.ID, Scenario: ev.Scenario, AcceptanceIDs: ev.AcceptanceIDs,
+			Environment: ev.Environment, Cluster: ev.Cluster, Namespace: ev.Namespace,
+			Object:      ev.ObjectKind + "/" + ev.ObjectName,
+			ImageDigest: ev.Workload.ImageDigest, ImageRef: ev.Workload.ImageRef,
+			RolloutVersion: ev.Workload.RolloutVersion, Ready: ev.Workload.Ready,
+			Result: ev.Result, EffectiveStatus: ch.envEffective(ev, fp),
+			Cleanup: ev.Cleanup, TempResources: ev.TempResources, Unverified: ev.Unverified,
+			FixOf: ev.FixOf, Note: note, ReportPath: ev.ReportPath, ReportFresh: fresh,
+			CandidateHead: ev.CandidateHead, SourceKind: ev.SourceKind, SourceVerified: false,
+			Generation: ev.EvidenceGeneration, At: ev.At,
+		}}, p.EnvEvidence...)
 	}
 	p.Red = &redState{Required: proj.redRequired(), Recorded: ch.redRecorded()}
 	if ch.RedSkip != nil && strings.TrimSpace(ch.RedSkip.Reason) != "" {
@@ -2356,6 +2473,32 @@ func writeHuman(w io.Writer, p statusPayload) {
 			}
 			if v.Note != "" {
 				fmt.Fprintf(w, "    %s\n", v.Note)
+			}
+		}
+	}
+	if len(p.EnvEvidence) > 0 {
+		fmt.Fprintln(w, "环境验证证据（非生产，不冒充生产发布读回）:")
+		for _, ev := range p.EnvEvidence {
+			fmt.Fprintf(w, "  %s %s %s %s@%s/%s 结果=%s 有效=%s 清理=%s 来源声明=%s 已验证=%t\n",
+				ev.ID, ev.Scenario, strings.Join(ev.AcceptanceIDs, ","), ev.Environment, ev.Cluster, ev.Namespace,
+				ev.Result, ev.EffectiveStatus, ev.Cleanup, ev.SourceKind, ev.SourceVerified)
+			img := ev.ImageDigest
+			if img == "" {
+				img = ev.ImageRef
+			}
+			fmt.Fprintf(w, "    镜像=%s rollout=%s ready=%t 候选=%s 报告=%s 摘要仍匹配=%t\n",
+				img, ev.RolloutVersion, ev.Ready, ev.CandidateHead, ev.ReportPath, ev.ReportFresh)
+			if len(ev.Unverified) > 0 {
+				fmt.Fprintf(w, "    未验证项: %s\n", strings.Join(ev.Unverified, "、"))
+			}
+			if ev.Cleanup == CleanupBlocked {
+				fmt.Fprintf(w, "    清理被阻断，不是“场景及清理全部完成”: %s\n", strings.Join(ev.TempResources, "、"))
+			}
+			if ev.FixOf != "" {
+				fmt.Fprintf(w, "    复验修复: %s\n", ev.FixOf)
+			}
+			if ev.Note != "" {
+				fmt.Fprintf(w, "    %s\n", ev.Note)
 			}
 		}
 	}

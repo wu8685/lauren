@@ -256,6 +256,9 @@ func (c *Change) requirementMet(root string, req Requirement, proj Project, fp F
 	if why := c.reportGate(root, proj, req, spec, fp); why != "" {
 		return false, why
 	}
+	if why := c.envGate(root, req, fp); why != "" {
+		return false, why
+	}
 	return true, ""
 }
 
@@ -597,6 +600,16 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 				n = append(n, "补齐问题 "+pb.ID+" 的根因与逃逸点分析（change problem analyze）")
 			}
 		}
+	}
+	envWanted := false
+	for _, req := range p.Requirements {
+		if req.Required && len(req.EnvScenarios) > 0 {
+			envWanted = true
+			break
+		}
+	}
+	if envWanted {
+		n = append(n, "导入环境验证证据（change env record）")
 	}
 	if len(c.pendingReusable()) > 0 {
 		n = append(n, "复核并复用修订声明的可复用证据")
