@@ -299,6 +299,11 @@ func (a *app) changeRevise(args []string) int {
 		if err := validateArtifact(*stage, ch.Policy.ArtifactLevel, m); err != nil {
 			return a.fail(ExitGate, err.Error()), nil
 		}
+		if *stage == StagePlan {
+			if err := validateInvariants(m, proj); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
+		}
 		for _, name := range append(append(append([]string{}, badInvalid...), retained...), reusable...) {
 			if !ch.evidenceKnown(name) {
 				return a.fail(ExitUsage, "证据 "+name+" 不存在。处置只接受检查名或 QA 报告的要求 ID，不是自由文本"), nil

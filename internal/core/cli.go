@@ -180,7 +180,7 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|red|plan|evidence")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|red|plan|evidence")
 	}
 	switch args[0] {
 	case "create":
@@ -215,6 +215,8 @@ func (a *app) cmdChange(args []string) int {
 		return a.changeProblem(args[1:])
 	case "report":
 		return a.changeReport(args[1:])
+	case "ac":
+		return a.changeAC(args[1:])
 	case "red":
 		return a.changeRed(args[1:])
 	case "plan":
@@ -228,7 +230,7 @@ func (a *app) cmdChange(args []string) int {
 
 func (a *app) changeReport(args []string) int {
 	if len(args) == 0 || args[0] != "submit" {
-		return a.fail(ExitUsage, "用法：lauren change report submit --requirement <id> --file <路径> --source self|declared|external")
+		return a.fail(ExitUsage, "用法：lauren change report submit --requirement <id> --file <路径> --source self|declared|external [--ac <AC-ID>...] [--uncovered <AC-ID=原因>...] [--added <场景>...]")
 	}
 	fs := flag.NewFlagSet("report submit", flag.ContinueOnError)
 	fs.SetOutput(a.err)
@@ -237,6 +239,10 @@ func (a *app) changeReport(args []string) int {
 	file := fs.String("file", "", "")
 	source := fs.String("source", "", "self、declared 或 external")
 	envFlag := fs.String("environment", "", "")
+	var acs, uncovered, added listArgs
+	fs.Var(&acs, "ac", "本报告逐项验证了的验收条件，可重复")
+	fs.Var(&uncovered, "uncovered", "QA 说明未覆盖的验收条件，格式 AC-ID=原因，可重复")
+	fs.Var(&added, "added", "QA 自主新增的场景，可重复")
 	if err := fs.Parse(args[1:]); err != nil {
 		return ExitUsage
 	}
@@ -283,13 +289,110 @@ func (a *app) changeReport(args []string) int {
 		if err != nil {
 			return a.fail(ExitUsage, "无法读取 QA 报告"), nil
 		}
+		verified, gaps, revisions, err := reportACEntries(*req, acs, uncovered)
+		if err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		var scenarios []string
+		for _, s := range added {
+			if strings.TrimSpace(s) != "" {
+				scenarios = append(scenarios, strings.TrimSpace(s))
+			}
+		}
 		ch.Reports = append(ch.Reports, QAReport{
 			ID: newID("q-"), Requirement: req.ID, Path: rel, Digest: sum, Environment: env,
 			Fingerprint: fp.Hash, SourceKind: *source, SourceVerified: false, At: time.Now().UTC(),
 			EvidenceGeneration: ch.EvidenceGeneration, Subject: ch.subjectHash(),
+			ACVerified: verified, ACUncovered: gaps, Added: scenarios, ACRevisions: revisions,
 		})
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "report", Message: req.ID + " " + rel + " " + *source})
 		return ExitOK, a.payload(root, "change report submit", ch, proj, fp)
+	})
+}
+
+// reportACEntries 校验报告引用的每条 AC 都属于这个要求，记下当时的 AC 修订。
+func reportACEntries(req Requirement, acs, uncovered []string) ([]string, []ACGap, map[string]string, error) {
+	byID := map[string]AcceptanceCondition{}
+	for _, ac := range req.ACs {
+		byID[ac.ID] = ac
+	}
+	revisions := map[string]string{}
+	var verified []string
+	seen := map[string]bool{}
+	for _, raw := range acs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		ac, ok := byID[id]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("验收条件 %s 不属于要求 %s", id, req.ID)
+		}
+		revisions[id] = acRevision(ac)
+		if !seen[id] {
+			seen[id] = true
+			verified = append(verified, id)
+		}
+	}
+	var gaps []ACGap
+	for _, raw := range uncovered {
+		id, reason, err := parseSkip(raw)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("--uncovered 的格式是 AC-ID=原因")
+		}
+		ac, ok := byID[id]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("验收条件 %s 不属于要求 %s", id, req.ID)
+		}
+		if seen[id] {
+			return nil, nil, nil, fmt.Errorf("验收条件 %s 不能既验证又未覆盖", id)
+		}
+		seen[id] = true
+		revisions[id] = acRevision(ac)
+		gaps = append(gaps, ACGap{ID: id, Reason: reason})
+	}
+	if len(revisions) == 0 {
+		revisions = nil
+	}
+	return verified, gaps, revisions, nil
+}
+
+func (a *app) changeAC(args []string) int {
+	if len(args) == 0 || args[0] != "waive" {
+		return a.fail(ExitUsage, "用法：lauren change ac waive --ac <AC-ID> --reason <原因> --source <来源> --scope <范围>")
+	}
+	fs := flag.NewFlagSet("ac waive", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	acID := fs.String("ac", "", "")
+	reason := fs.String("reason", "", "")
+	source := fs.String("source", "", "")
+	scope := fs.String("scope", "", "")
+	if err := fs.Parse(args[1:]); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*acID) == "" || strings.TrimSpace(*reason) == "" || strings.TrimSpace(*source) == "" || strings.TrimSpace(*scope) == "" {
+		return a.fail(ExitUsage, "豁免需要 --ac、--reason、--source 和 --scope，不能默默跳过")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以豁免验收条件"), nil
+		}
+		_, ac, ok := findAC(proj, *acID)
+		if !ok {
+			return a.fail(ExitUsage, "没有验收条件 "+*acID), nil
+		}
+		if fp.Kind != "ok" {
+			return a.fail(ExitGate, fp.Note), nil
+		}
+		ch.ACWaivers = append(ch.ACWaivers, ACWaiver{
+			AC: ac.ID, Revision: acRevision(ac), Reason: strings.TrimSpace(*reason),
+			Source: strings.TrimSpace(*source), Scope: strings.TrimSpace(*scope),
+			Fingerprint: fp.Hash, Generation: ch.EvidenceGeneration, At: time.Now().UTC(),
+		})
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "ac-waive", Message: ac.ID + "：" + strings.TrimSpace(*reason)})
+		return ExitOK, a.payload(root, "change ac waive", ch, proj, fp)
 	})
 }
 
@@ -584,6 +687,11 @@ func (a *app) changeSubmit(args []string) int {
 		if err := validateArtifact(st, ch.Policy.ArtifactLevel, m); err != nil {
 			return a.fail(ExitGate, err.Error()), nil
 		}
+		if st == StagePlan {
+			if err := validateInvariants(m, proj); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
+		}
 		revised := st != ch.Stage || ch.artifact(st) != nil
 		ch.addArtifact(st, canon)
 		if revised {
@@ -764,6 +872,20 @@ func (a *app) changeAccept(args []string) int {
 		if *what == "delivery" {
 			if fp.Kind != "ok" {
 				return a.fail(ExitGate, fp.Note), nil
+			}
+			// 高风险验收条件没有有效行为证据或独立 QA 时，不能显式接受交付。
+			// 豁免必须先用 change ac waive 记下原因、来源和范围。
+			var refused []string
+			for _, s := range ch.evaluateACs(root, proj, fp) {
+				if !s.Req.Required || s.AC.priority() != ACPriorityHigh {
+					continue
+				}
+				if s.State != ACStateVerified && s.State != ACStateWaived {
+					refused = append(refused, s.AC.ID)
+				}
+			}
+			if len(refused) > 0 {
+				return a.fail(ExitGate, "高风险验收条件 "+strings.Join(refused, "、")+" 缺行为证据或独立 QA，不能显式接受交付。补齐证据，或 change ac waive 记录豁免"), nil
 			}
 			acc.BindKind = BindWorktree
 			acc.Fingerprint = fp.Hash
@@ -1412,15 +1534,18 @@ type checkView struct {
 }
 
 type reportView struct {
-	Requirement    string `json:"requirement"`
-	Path           string `json:"path"`
-	Digest         string `json:"digest"`
-	Environment    string `json:"environment"`
-	Fingerprint    string `json:"fingerprint"`
-	SourceKind     string `json:"source_kind"`
-	SourceVerified bool   `json:"source_verified"`
-	Fresh          bool   `json:"fresh"`
-	Note           string `json:"note,omitempty"`
+	Requirement    string   `json:"requirement"`
+	Path           string   `json:"path"`
+	Digest         string   `json:"digest"`
+	Environment    string   `json:"environment"`
+	Fingerprint    string   `json:"fingerprint"`
+	SourceKind     string   `json:"source_kind"`
+	SourceVerified bool     `json:"source_verified"`
+	Fresh          bool     `json:"fresh"`
+	Note           string   `json:"note,omitempty"`
+	ACVerified     []string `json:"ac_verified,omitempty"`
+	ACUncovered    []ACGap  `json:"ac_uncovered,omitempty"`
+	Added          []string `json:"added_scenarios,omitempty"`
 }
 
 type problemView struct {
@@ -1481,6 +1606,9 @@ type facts struct {
 	IndependentAcceptance bool   `json:"independent_acceptance"`
 	SourceVerified        bool   `json:"source_verified"`
 	AcceptanceSource      string `json:"acceptance_source,omitempty"`
+	// ACCoverageMet 为 true 表示必达要求的验收条件都已验证或被显式豁免。
+	// 没有声明验收条件的项目恒为 true。
+	ACCoverageMet bool `json:"ac_coverage_met"`
 }
 
 type statusPayload struct {
@@ -1507,6 +1635,7 @@ type statusPayload struct {
 	Reports         []reportView   `json:"reports,omitempty"`
 	Next            []string       `json:"next,omitempty"`
 	PlanPending     *PlanProposal  `json:"plan_pending,omitempty"`
+	ACCoverage      []acView       `json:"ac_coverage,omitempty"`
 	Workspace       *workspaceView `json:"workspace,omitempty"`
 	PlanView        *planView      `json:"plan_view,omitempty"`
 	History         []Event        `json:"history,omitempty"`
@@ -1619,13 +1748,16 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 		IndependentAcceptance: ch.independentRequirementsMet(root, proj, fp),
 		SourceVerified:        false,
 		AcceptanceSource:      source,
+		ACCoverageMet:         acCoverageMet(ch.evaluateACs(root, proj, fp)),
 	}
+	p.ACCoverage = ch.acViews(root, proj, fp)
 	for _, rep := range ch.Reports {
 		fresh, note := ch.describeReport(root, proj, rep, fp)
 		p.Reports = append(p.Reports, reportView{
 			Requirement: rep.Requirement, Path: rep.Path, Digest: rep.Digest, Environment: rep.Environment,
 			Fingerprint: rep.Fingerprint, SourceKind: rep.SourceKind, SourceVerified: false,
 			Fresh: fresh, Note: note,
+			ACVerified: rep.ACVerified, ACUncovered: rep.ACUncovered, Added: rep.Added,
 		})
 	}
 	p.Red = &redState{Required: proj.redRequired(), Recorded: ch.redRecorded()}
@@ -1873,6 +2005,35 @@ func writeHuman(w io.Writer, p statusPayload) {
 		fmt.Fprintln(w, "QA 报告:")
 		for _, rep := range p.Reports {
 			fmt.Fprintf(w, "  %s %s 来源声明=%s 已验证=%t 摘要仍匹配=%t\n", rep.Requirement, rep.Path, rep.SourceKind, rep.SourceVerified, rep.Fresh)
+		}
+	}
+	if len(p.ACCoverage) > 0 {
+		fmt.Fprintln(w, "验收条件覆盖:")
+		for _, v := range p.ACCoverage {
+			fmt.Fprintf(w, "  %s %s 状态=%s 要求=%s 修订=%s\n", v.ID, v.Priority, v.State, v.Requirement, v.Revision)
+			if v.Evidence != nil {
+				fmt.Fprintf(w, "    行为: %s %s env=%s 日志=%s\n", v.Evidence.Check, v.Evidence.Run, v.Evidence.Environment, v.Evidence.LogPath)
+			}
+			if v.QA != nil {
+				fmt.Fprintf(w, "    QA: %s %s 结论=%s 有效=%t\n", v.QA.Report, v.QA.SourceKind, v.QA.Result, v.QA.Fresh)
+			}
+			if v.Waiver != nil {
+				fmt.Fprintf(w, "    豁免: %s 来源=%s 范围=%s\n", v.Waiver.Reason, v.Waiver.Source, v.Waiver.Scope)
+			}
+			if len(v.Missing) > 0 {
+				var legs []string
+				for _, m := range v.Missing {
+					if m == "behavior" {
+						legs = append(legs, "行为证据")
+					} else {
+						legs = append(legs, "独立 QA")
+					}
+				}
+				fmt.Fprintf(w, "    缺: %s\n", strings.Join(legs, "、"))
+			}
+			if v.Note != "" {
+				fmt.Fprintf(w, "    %s\n", v.Note)
+			}
 		}
 	}
 	if len(p.Problems) > 0 {

@@ -14,3 +14,4 @@ jobs:
       - run: go vet ./...
       - run: go build -o dist/lauren ./cmd/lauren
       - run: bash examples/shelf/run-demo.sh
+      - run: bash examples/ac-coverage/run-demo.sh

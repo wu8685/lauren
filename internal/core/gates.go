@@ -14,12 +14,27 @@ func (c *Change) syncCatalog(proj Project) {
 	h := catalogHash(c.projectView(proj))
 	if c.CatalogHash == "" {
 		c.CatalogHash = h
+		c.ACCatalog = acRevisionMap(c.projectView(proj))
 		return
 	}
 	if c.CatalogHash != h {
+		view := c.projectView(proj)
+		next := acRevisionMap(view)
 		c.CatalogHash = h
 		c.invalidateEvidence()
 		c.History = append(c.History, Event{At: time.Now().UTC(), Kind: "catalog", Message: "checks、requirements 或检查超时变了，已有证据作废"})
+		// AC 的修订、删除和新增单独留痕：同一 ID 内容变了不能伪装成同一要求。
+		if c.ACCatalog != nil {
+			if msg := acRevisionDiff(c.ACCatalog, next); msg != "" {
+				c.History = append(c.History, Event{At: time.Now().UTC(), Kind: "ac-revision", Message: msg})
+			}
+		}
+		c.ACCatalog = next
+		return
+	}
+	if c.ACCatalog == nil {
+		// 升级前创建的变更没有 AC 目录，补齐但不补造历史。
+		c.ACCatalog = acRevisionMap(c.projectView(proj))
 	}
 }
 
@@ -335,6 +350,14 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 				bad = append(bad, why)
 			}
 		}
+		for _, s := range c.evaluateACs(root, p, fp) {
+			if !s.Req.Required {
+				continue
+			}
+			if s.State != ACStateVerified && s.State != ACStateWaived {
+				bad = append(bad, acGateMessage(s))
+			}
+		}
 		if c.liveAccept("delivery", BindWorktree, fp.Hash) == nil {
 			bad = append(bad, "交付尚未被接受。检查通过不等于交付接受")
 		}
@@ -548,6 +571,12 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 		n = append(n, "记录交付接受")
 		if c.Policy.ReleaseStage == ReleaseIncluded {
 			n = append(n, "记录合入集成分支")
+		}
+		// 点名具体缺失的验收条件，而不是笼统提示“需要 QA”。
+		for _, s := range c.evaluateACs(root, p, fp) {
+			if s.Req.Required && s.State != ACStateVerified && s.State != ACStateWaived {
+				n = append(n, "补齐验收条件 "+s.AC.ID+"："+acGapBrief(s))
+			}
 		}
 	}
 	if c.Stage == StageRelease {

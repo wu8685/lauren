@@ -1,0 +1,1 @@
+{"goal": "中断与接管行为可追踪", "acceptance": ["AC-CANCEL-REPLACE", "AC-TAKEOVER-DELETE", "AC-RESTART-RECOVERY", "AC-OFFLINE-HOLD"], "baseline": "31 个真实执行的叶子用例"}

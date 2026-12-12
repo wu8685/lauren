@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "environments": ["development", "integration", "staging", "production"],
+  "defaults": {
+    "environment": "development",
+    "release_stage": "excluded",
+    "artifact_level": "standard",
+    "integration_branch": "main",
+    "reports_dir": ".lauren/reports",
+    "red_gate": "off"
+  },
+  "checks": [
+    {"name": "unit", "layer": "unit", "gate": "self_verification", "argv": ["./checks/unit.sh"], "required": true, "require_executed": true},
+    {"name": "matrix", "layer": "integration", "gate": "acceptance", "argv": ["./checks/matrix.sh"], "required": true, "environments": ["integration"],
+     "covers": ["AC-TAKEOVER-DELETE", "AC-RESTART-RECOVERY", "AC-OFFLINE-HOLD"]},
+    {"name": "cancel-replace", "layer": "integration", "gate": "acceptance", "argv": ["./checks/cancel-replace.sh"], "required": false, "environments": ["integration"],
+     "covers": ["AC-CANCEL-REPLACE"]}
+  ],
+  "requirements": [
+    {"id": "pod-ops", "claim": "中断与接管的行为可追踪", "min_layer": "integration", "required": true, "check": "matrix", "independent": true, "requires_report": true,
+     "acs": [
+       {"id": "AC-CANCEL-REPLACE", "behavior": "Replace 取消后资源收敛，不出现无 owner 的永久卡死", "given": "Replace 进行中", "when": "Stopping 或 Stopped 时 OperationJob 被删除", "then": "继续必要停止或恢复，后续同类操作可接管", "priority": "high"},
+       {"id": "AC-TAKEOVER-DELETE", "behavior": "原 OperationJob 消失后 Delete 可接管，不错误恢复旧 Pod", "given": "Replace/RDF/ScaleIn 停在 Stopped", "when": "原 OperationJob 消失后发起 Delete", "then": "可接管删除"},
+       {"id": "AC-RESTART-RECOVERY", "behavior": "Restart 被取消后，新 Restart 能接管并恢复全部容器"},
+       {"id": "AC-OFFLINE-HOLD", "behavior": "Offline 中断后保持停止，不借接管绕过 Online", "priority": "high"}
+     ]}
+  ]
+}

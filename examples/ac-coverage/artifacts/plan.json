@@ -1,0 +1,5 @@
+{"approach": "围绕状态机收敛实现", "risks": "取消后资源消失、后续同类操作接管没有成为可追踪验收条件", "prechecks": ["unit"],
+ "invariants": [
+   {"id": "INV-OWNER", "statement": "任何停止中的资源都有 owner，不出现无 owner 永久卡死", "covers": ["AC-CANCEL-REPLACE", "AC-OFFLINE-HOLD"]},
+   {"id": "INV-TAKEOVER", "statement": "同类操作可接管已消失的原操作，不错误恢复旧资源", "covers": ["AC-TAKEOVER-DELETE", "AC-RESTART-RECOVERY"]}
+ ]}

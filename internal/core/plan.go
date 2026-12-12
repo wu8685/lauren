@@ -14,6 +14,15 @@ func (s *includeArgs) Set(v string) error {
 	return nil
 }
 
+// listArgs 收集可重复出现的字符串参数，比如报告里的 --ac 和 --added。
+type listArgs []string
+
+func (s *listArgs) String() string { return strings.Join(*s, ",") }
+func (s *listArgs) Set(v string) error {
+	*s = append(*s, strings.TrimSpace(v))
+	return nil
+}
+
 type skipArgs []string
 
 func (s *skipArgs) String() string { return strings.Join(*s, ",") }

@@ -349,6 +349,38 @@ func (p Project) validate() error {
 			return err
 		}
 	}
+	acIDs := map[string]string{}
+	for _, req := range p.Requirements {
+		for _, ac := range req.ACs {
+			if !acIDPattern.MatchString(ac.ID) {
+				return fmt.Errorf("验收条件 ID %q 不合法：字母数字开头，可带 . _ -", ac.ID)
+			}
+			if prev, dup := acIDs[ac.ID]; dup {
+				return fmt.Errorf("验收条件 %s 重复（要求 %s 和 %s）", ac.ID, prev, req.ID)
+			}
+			acIDs[ac.ID] = req.ID
+			if strings.TrimSpace(ac.Behavior) == "" {
+				return fmt.Errorf("验收条件 %s 缺少用户可观察行为 behavior", ac.ID)
+			}
+			switch ac.Priority {
+			case "", ACPriorityNormal, ACPriorityHigh:
+			default:
+				return fmt.Errorf("验收条件 %s 的 priority 只能是 high 或 normal", ac.ID)
+			}
+		}
+	}
+	for _, ch := range p.Checks {
+		seen := map[string]bool{}
+		for _, id := range ch.Covers {
+			if _, ok := acIDs[id]; !ok {
+				return fmt.Errorf("检查 %s 的 covers 引用了不存在的验收条件 %s", ch.Name, id)
+			}
+			if seen[id] {
+				return fmt.Errorf("检查 %s 的 covers 重复 %s", ch.Name, id)
+			}
+			seen[id] = true
+		}
+	}
 	return nil
 }
 
