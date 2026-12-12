@@ -88,6 +88,13 @@ type Defaults struct {
 	CheckTimeoutSeconds int64  `json:"check_timeout_seconds,omitempty"`
 	ReportsDir          string `json:"reports_dir,omitempty"`
 	RedGate             string `json:"red_gate,omitempty"`
+	// 交付一致性的过期策略与限制策略。delivery_stale_seconds 是外部状态
+	// 读回的有效期，旧成功读回不能永久有效；缺省见 defaultDeliveryStaleSeconds。
+	// 两个 policy 省略等同 block：临时 Go replace 和依赖未发布默认硬阻断，
+	// 显式写 warn 才降级为警告。
+	DeliveryStaleSeconds     int64  `json:"delivery_stale_seconds,omitempty"`
+	DeliveryReplacePolicy    string `json:"delivery_replace_policy,omitempty"`
+	DeliveryUnreleasedPolicy string `json:"delivery_unreleased_policy,omitempty"`
 }
 
 type CheckSpec struct {
@@ -160,32 +167,34 @@ type Policy struct {
 }
 
 type Change struct {
-	ID                 string            `json:"id"`
-	Goal               string            `json:"goal"`
-	Stage              string            `json:"stage"`
-	Status             string            `json:"status"`
-	Policy             Policy            `json:"policy"`
-	CatalogHash        string            `json:"catalog_hash"`
-	EvidenceGeneration int               `json:"evidence_generation"`
-	Artifacts          []Artifact        `json:"artifacts"`
-	Runs               []CheckRun        `json:"runs"`
-	Reports            []QAReport        `json:"reports,omitempty"`
-	EnvEvidence        []EnvEvidence     `json:"env_evidence,omitempty"`
-	ACWaivers          []ACWaiver        `json:"ac_waivers,omitempty"`
-	ACCatalog          map[string]string `json:"ac_catalog,omitempty"`
-	Problems           []Problem         `json:"problems"`
-	Accepts            []Accept          `json:"accepts"`
-	DeclaredVersion    *VersionFact      `json:"declared_version,omitempty"`
-	Merge              *MergeRecord      `json:"merge,omitempty"`
-	ReleaseHold        *ReleaseHold      `json:"release_hold,omitempty"`
-	Block              *BlockInfo        `json:"block,omitempty"`
-	History            []Event           `json:"history"`
-	CreatedAt          time.Time         `json:"created_at"`
-	RedSkip            *RedSkip          `json:"red_skip,omitempty"`
-	Plan               *CheckPlan        `json:"plan,omitempty"`
-	PlanPending        *PlanProposal     `json:"plan_pending,omitempty"`
-	Revisions          []Revision        `json:"revisions,omitempty"`
-	Reuses             []EvidenceReuse   `json:"evidence_reuses,omitempty"`
+	ID                 string             `json:"id"`
+	Goal               string             `json:"goal"`
+	Stage              string             `json:"stage"`
+	Status             string             `json:"status"`
+	Policy             Policy             `json:"policy"`
+	CatalogHash        string             `json:"catalog_hash"`
+	EvidenceGeneration int                `json:"evidence_generation"`
+	Artifacts          []Artifact         `json:"artifacts"`
+	Runs               []CheckRun         `json:"runs"`
+	Reports            []QAReport         `json:"reports,omitempty"`
+	EnvEvidence        []EnvEvidence      `json:"env_evidence,omitempty"`
+	Delivery           []DeliveryManifest `json:"delivery,omitempty"`
+	DeliveryWaivers    []DeliveryWaiver   `json:"delivery_waivers,omitempty"`
+	ACWaivers          []ACWaiver         `json:"ac_waivers,omitempty"`
+	ACCatalog          map[string]string  `json:"ac_catalog,omitempty"`
+	Problems           []Problem          `json:"problems"`
+	Accepts            []Accept           `json:"accepts"`
+	DeclaredVersion    *VersionFact       `json:"declared_version,omitempty"`
+	Merge              *MergeRecord       `json:"merge,omitempty"`
+	ReleaseHold        *ReleaseHold       `json:"release_hold,omitempty"`
+	Block              *BlockInfo         `json:"block,omitempty"`
+	History            []Event            `json:"history"`
+	CreatedAt          time.Time          `json:"created_at"`
+	RedSkip            *RedSkip           `json:"red_skip,omitempty"`
+	Plan               *CheckPlan         `json:"plan,omitempty"`
+	PlanPending        *PlanProposal      `json:"plan_pending,omitempty"`
+	Revisions          []Revision         `json:"revisions,omitempty"`
+	Reuses             []EvidenceReuse    `json:"evidence_reuses,omitempty"`
 }
 
 // Revision 是一次显式的需求/方案修订。历史产物和证据只读保留；
@@ -353,6 +362,107 @@ type EnvEvidence struct {
 	SourceVerified     bool            `json:"source_verified"`
 	EvidenceGeneration int             `json:"evidence_generation"`
 	At                 time.Time       `json:"at"`
+}
+
+// DeliveryPR 是主 PR 的状态读回。opened、CI passed、review approved、merged
+// 是不同事实，分别记录，不合并成一个 delivered=true。身份是 repo + number。
+type DeliveryPR struct {
+	Repo         string `json:"repo"`
+	Number       string `json:"number"`
+	SourceBranch string `json:"source_branch"`
+	TargetBranch string `json:"target_branch"`
+	HeadSHA      string `json:"head_sha"`
+	BaseSHA      string `json:"base_sha"`
+	Mergeable    string `json:"mergeable"` // mergeable、conflicting、unknown
+	CI           string `json:"ci"`        // passing、failing、pending、unknown
+	Reviews      string `json:"reviews"`   // approved、changes_requested、pending、none、unknown
+	Merged       bool   `json:"merged"`
+	MergedSHA    string `json:"merged_sha,omitempty"`
+}
+
+// DeliveryDependency 是一条跨仓库依赖的读回：API repo 的 PR、release tag，
+// 和主仓 go.mod/vendor 实际引用的版本。临时本地 replace 要结构化记录，
+// 不能只躺在自由文本里继续交付。
+type DeliveryDependency struct {
+	ID                string `json:"id"`
+	Repo              string `json:"repo"`
+	PR                string `json:"pr,omitempty"`
+	ReleaseTag        string `json:"release_tag,omitempty"`
+	ReferencedVersion string `json:"referenced_version,omitempty"`
+	Replace           bool   `json:"replace,omitempty"`
+}
+
+// DeliveryBuild 是一次构建的读回：pipeline、源 commit、镜像不可变引用和结果。
+// 镜像用 digest（sha256:<64 位十六进制>）或 name@sha256:... 标识，可变 tag 不行。
+type DeliveryBuild struct {
+	ID           string `json:"id"`
+	Pipeline     string `json:"pipeline"`
+	SourceCommit string `json:"source_commit"`
+	ImageRepo    string `json:"image_repo"`
+	ImageTag     string `json:"image_tag,omitempty"`
+	ImageDigest  string `json:"image_digest,omitempty"`
+	ImageRef     string `json:"image_ref,omitempty"`
+	Result       string `json:"result"` // success、failed、running、unknown
+	Report       string `json:"report,omitempty"`
+}
+
+// DeliveryDeployment 是一个环境里工作负载实际跑哪份镜像的读回。
+// 分支镜像可以提供测试环境集成证据，但生产发布证据必须绑合入 SHA。
+type DeliveryDeployment struct {
+	ID             string `json:"id"`
+	Environment    string `json:"environment"`
+	Cluster        string `json:"cluster"`
+	Namespace      string `json:"namespace"`
+	ImageDigest    string `json:"image_digest,omitempty"`
+	ImageRef       string `json:"image_ref,omitempty"`
+	RolloutVersion string `json:"rollout_version,omitempty"`
+	Ready          bool   `json:"ready"`
+}
+
+// DeliveryLimitation 是一条未解决限制。阻断与非阻断分开：API 未发布、
+// 临时 replace、必需 QA 过期、CRD/部署约束未满足等是阻断，不能靠改
+// summary 文本绕过；豁免必须有来源、原因和范围。
+type DeliveryLimitation struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Description string `json:"description"`
+	Blocking    bool   `json:"blocking,omitempty"`
+	Resolved    bool   `json:"resolved,omitempty"`
+}
+
+// DeliveryManifest 是一份导入的交付一致性清单：PR、跨仓库依赖、构建、
+// 部署和未解决限制，绑定候选 SHA、候选指纹、validation generation 和读回时间。
+// 清单文件摘要由程序计算；来源只是声明，SourceVerified 恒为 false。
+type DeliveryManifest struct {
+	ID             string               `json:"id"`
+	Path           string               `json:"path"`
+	Digest         string               `json:"digest"`
+	CandidateHead  string               `json:"candidate_head"`
+	Fingerprint    string               `json:"fingerprint"`
+	Generation     int                  `json:"generation"`
+	ReadAt         time.Time            `json:"read_at"`
+	ImportedAt     time.Time            `json:"imported_at"`
+	PR             *DeliveryPR          `json:"pr,omitempty"`
+	Dependencies   []DeliveryDependency `json:"dependencies,omitempty"`
+	Builds         []DeliveryBuild      `json:"builds,omitempty"`
+	Deployments    []DeliveryDeployment `json:"deployments,omitempty"`
+	Limitations    []DeliveryLimitation `json:"limitations,omitempty"`
+	Note           string               `json:"note,omitempty"`
+	SourceKind     string               `json:"source_kind"`
+	SourceVerified bool                 `json:"source_verified"`
+}
+
+// DeliveryWaiver 是对一条阻断限制的显式豁免，绑定当时的候选指纹和
+// validation generation；任一变化后不再生效，不能默默放行。
+type DeliveryWaiver struct {
+	ID          string    `json:"id"`
+	Limitation  string    `json:"limitation"`
+	Reason      string    `json:"reason"`
+	Source      string    `json:"source"`
+	Scope       string    `json:"scope"`
+	Fingerprint string    `json:"fingerprint"`
+	Generation  int       `json:"generation"`
+	At          time.Time `json:"at"`
 }
 
 type Problem struct {

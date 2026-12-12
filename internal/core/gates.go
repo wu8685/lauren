@@ -364,6 +364,9 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		if c.liveAccept("delivery", BindWorktree, fp.Hash) == nil {
 			bad = append(bad, "交付尚未被接受。检查通过不等于交付接受")
 		}
+		// 已导入交付清单时，推进前重新核对一致性：接受后发生的 rebase、
+		// 读回过期或清单漂移同样挡住推进，不能沿用接受时的旧结论。
+		bad = append(bad, c.deliveryGate(root, p, fp, time.Now().UTC())...)
 		if len(bad) > 0 {
 			return "", bad
 		}
@@ -392,6 +395,11 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		}
 		bad := c.requiredFresh(p, GateRelease, fp)
 		if len(bad) > 0 {
+			return "", bad
+		}
+		// 生产发布证据必须绑合入 SHA：交付清单里由分支 commit 构建的镜像
+		// 不能冒充合入 SHA 的生产发布，推进前再核对一次。
+		if bad := c.deliveryGate(root, p, fp, time.Now().UTC()); len(bad) > 0 {
 			return "", bad
 		}
 		return StageRetro, nil
@@ -600,6 +608,16 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 	}
 	if envWanted {
 		n = append(n, "导入环境验证证据（change env record）")
+	}
+	// 点名需要刷新的具体交付对象，而不是笼统提示"交付不一致"。
+	if len(c.Delivery) > 0 {
+		for _, is := range c.deliveryIssues(root, p, fp, time.Now().UTC()) {
+			if is.Severity == deliveryBlocking {
+				n = append(n, "刷新交付状态 "+is.Object+"（"+is.Code+"）")
+			}
+		}
+	} else if c.Stage == StageAccept || c.Stage == StageRelease {
+		n = append(n, "导入交付一致性清单（change delivery import）")
 	}
 	if len(c.pendingReusable()) > 0 {
 		n = append(n, "复核并复用修订声明的可复用证据")
