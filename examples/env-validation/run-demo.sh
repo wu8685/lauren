@@ -131,7 +131,13 @@ EOF
 # 复验通过：问题标成已验证修复，验收放行进入复盘。
 "$BIN" --json status | python3 -c 'import json,sys; pb=json.load(sys.stdin)["problems"][0]; assert pb["verified_fixed"] is True, pb'
 "$BIN" change advance
-"$BIN" change problem dispose --problem "$("$BIN" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["problems"][0]["id"])')" --disposition implemented --reason "复验通过，防御已进检查与问题库"
+PID=$("$BIN" --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["problems"][0]["id"])')
+"$BIN" change problem dispose --problem "$PID" --disposition implemented --reason "复验通过，防御已进检查与问题库"
+# 复盘还要回答根因和逃逸点：为什么实现自验和首轮 QA 没有发现。
+"$BIN" change problem analyze --problem "$PID" \
+  --root-cause "取消后旧副本提前回收" \
+  --escape environment_diff \
+  --escape-why "自验矩阵只跑本地，没有真实集群里 Stopping 中删除的场景"
 "$BIN" change submit --artifact artifacts/retro.json
 "$BIN" change advance
 "$BIN" status

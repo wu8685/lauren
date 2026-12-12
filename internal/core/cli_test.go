@@ -173,12 +173,18 @@ func TestExcludedReleaseAndPolicy(t *testing.T) {
 	if m["stage"] != StageRetro {
 		t.Fatalf("excluded 应跳过发布进入复盘，得到 %v", m["stage"])
 	}
-	must(t, dir, ExitOK, "change", "problem", "add", "--summary", "曾漏掉关闭路径", "--disposition", "later", "--reason", "以后再说")
+	m = must(t, dir, ExitOK, "change", "problem", "add", "--summary", "曾漏掉关闭路径", "--disposition", "later", "--reason", "以后再说")
+	pid := m["problems"].([]any)[0].(map[string]any)["id"].(string)
 	st = must(t, dir, ExitOK, "status")
 	if st["problems"].([]any)[0].(map[string]any)["verified_fixed"] != false {
 		t.Fatal("later 不是 verified-fixed")
 	}
 	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/retro.json")
+	_, m, errb = runAt(t, dir, "change", "advance")
+	if !strings.Contains(errText(m, errb), "逃逸点") {
+		t.Fatalf("缺逃逸点分析不能关闭复盘: %s", errText(m, errb))
+	}
+	must(t, dir, ExitOK, "change", "problem", "analyze", "--problem", pid, "--root-cause", "旧逻辑漏了关闭分支", "--escape", "test_gap", "--escape-why", "单元测试没有覆盖关闭路径")
 	m = must(t, dir, ExitOK, "change", "advance")
 	if m["status"] != StatusClosed {
 		t.Fatalf("status=%v", m["status"])

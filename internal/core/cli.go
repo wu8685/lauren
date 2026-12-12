@@ -30,7 +30,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		a.fail(ExitUsage, "用法：lauren init | init-worktree | change | check | status | history | next | session-context | host | skills")
+		a.fail(ExitUsage, "用法：lauren init | init-worktree | change | check | status | history | next | session-context | problems | host | skills")
 		return ExitUsage
 	}
 	switch rest[0] {
@@ -48,6 +48,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return a.cmdNext(rest[1:])
 	case "session-context":
 		return a.cmdSessionContext(rest[1:])
+	case "problems":
+		return a.cmdProblems(rest[1:])
 	case "host":
 		return a.cmdHost(rest[1:])
 	case "skills":
@@ -444,7 +446,7 @@ func (a *app) changeEnv(args []string) int {
 		ev.SourceVerified = false
 		// 先把 fail/pass 链接进问题库，成功后才把证据追加到变更上。
 		// 反过来会在问题库写盘失败时留下「变更已带证据、问题库缺记录」的部分状态。
-		if err := noteEnvEvidence(root, &proj, ch, ev); err != nil {
+		if err := noteEnvEvidence(root, &proj, ch, ev, fp); err != nil {
 			return a.fail(ExitInternal, err.Error()), nil
 		}
 		ch.EnvEvidence = append(ch.EnvEvidence, ev)
@@ -695,11 +697,31 @@ func (a *app) changeCreate(args []string) int {
 	if err := createChange(root, &created); err != nil {
 		return a.fail(ExitUsage, err.Error())
 	}
+	// 创建相似变更时检索公共问题库，呈现相关历史问题和可选的验收场景。
+	// 这是提示，不是门禁；scope=change 的问题不进入检索。
+	libs, lerr := loadLibrary(root)
+	if lerr != nil {
+		return a.fail(ExitInternal, lerr.Error())
+	}
+	related := problemInfoViews(relatedProblems(libs, *goal))
 	if a.json {
-		return a.emit(ExitOK, map[string]any{"ok": true, "command": "change create", "id": created.ID, "stage": created.Stage, "policy": created.Policy})
+		m := map[string]any{"ok": true, "command": "change create", "id": created.ID, "stage": created.Stage, "policy": created.Policy}
+		if len(related) > 0 {
+			m["related_problems"] = related
+		}
+		return a.emit(ExitOK, m)
 	}
 	fmt.Fprintf(a.out, "变更 %s\n阶段: %s\n环境: %s\n发布阶段: %s\n产物级别: %s\n集成: %s %s\n",
 		created.ID, created.Stage, pol.Environment, pol.ReleaseStage, pol.ArtifactLevel, pol.IntegrationIntent, pol.IntegrationBranch)
+	if len(related) > 0 {
+		fmt.Fprintln(a.out, "相关历史问题（提示性，不是门禁）:")
+		for _, v := range related {
+			fmt.Fprintf(a.out, "  %s %s 次数=%d 逃逸点=%s\n", v.ID, v.Title, v.Count, v.EscapePoint)
+			for _, imp := range v.Improvements {
+				fmt.Fprintf(a.out, "    可选改进: %s %s 已验证=%t\n", imp.Kind, imp.Target, imp.Verified)
+			}
+		}
+	}
 	return ExitOK
 }
 
@@ -1297,15 +1319,21 @@ func isSHA(s string) bool {
 
 func (a *app) changeProblem(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change problem add|dispose|verify")
+		return a.fail(ExitUsage, "用法：lauren change problem add|analyze|dispose|verify|improve|apply")
 	}
 	switch args[0] {
 	case "add":
 		return a.problemAdd(args[1:])
+	case "analyze":
+		return a.problemAnalyze(args[1:])
 	case "dispose":
 		return a.problemDispose(args[1:])
 	case "verify":
 		return a.problemVerify(args[1:])
+	case "improve":
+		return a.problemImprove(args[1:])
+	case "apply":
+		return a.problemApply(args[1:])
 	default:
 		return a.fail(ExitUsage, "未知 problem 子命令")
 	}
@@ -1329,6 +1357,13 @@ func (a *app) problemAdd(args []string) int {
 	reason := fs.String("reason", "", "")
 	defense := fs.String("defense", "", "")
 	scope := fs.String("scope", "project", "")
+	rootCause := fs.String("root-cause", "", "技术根因")
+	escape := fs.String("escape", "", "流程逃逸点分类")
+	escapeWhy := fs.String("escape-why", "", "为什么现有检查没有发现")
+	source := fs.String("source", "", "发现来源，如 cluster_qa")
+	report := fs.String("report", "", "原始报告引用")
+	var acs listArgs
+	fs.Var(&acs, "ac", "关联的验收条件 AC-ID，可重复")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
@@ -1349,16 +1384,26 @@ func (a *app) problemAdd(args []string) int {
 	if *scope != "project" && *scope != "change" {
 		return a.fail(ExitUsage, "适用范围只能是 project 或 change，不会自动变成全局规则")
 	}
+	if err := validateEscapeFields(*rootCause, *escape, *escapeWhy); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
 	root, _ := a.projectRoot()
 	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
 		if ch.Stage != StageRetro {
 			return a.fail(ExitGate, "记录问题是复盘与改进的内容"), nil
 		}
+		for _, ac := range acs {
+			if _, _, ok := findAC(proj, strings.TrimSpace(ac)); !ok {
+				return a.fail(ExitUsage, "没有验收条件 "+ac), nil
+			}
+		}
 		pb, promoted, err := recordProblem(root, &proj, ch, problemInput{
 			Title: *title, Layer: *layer, Symptom: *symptom, Repro: *repro, Expected: *expected, Actual: *actual,
 			Detail: *detail, Defense: *defense, TargetCheck: *target, Scope: *scope, Note: *note,
 			Disposition: *disp, Reason: *reason,
-		}, true)
+			RootCause: *rootCause, Escape: *escape, EscapeWhy: *escapeWhy, Source: *source, Report: *report,
+			ACs: acs,
+		}, fp, true)
 		if err != nil {
 			return a.fail(ExitUsage, err.Error()), nil
 		}
@@ -1368,6 +1413,66 @@ func (a *app) problemAdd(args []string) int {
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "problem", Message: pb.ID + " count=" + fmt.Sprint(pb.Count)})
 		return ExitOK, a.payload(root, "change problem add", ch, proj, fp)
+	})
+}
+
+// problemAnalyze 记录技术根因、流程逃逸点和“为什么现有检查没有发现”。
+// 没有这段分析的复盘不能关闭。
+func (a *app) problemAnalyze(args []string) int {
+	fs := flag.NewFlagSet("problem analyze", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	rootCause := fs.String("root-cause", "", "技术根因")
+	escape := fs.String("escape", "", "流程逃逸点分类")
+	escapeWhy := fs.String("escape-why", "", "为什么现有检查没有发现")
+	source := fs.String("source", "", "发现来源")
+	report := fs.String("report", "", "原始报告引用")
+	var acs listArgs
+	fs.Var(&acs, "ac", "关联的验收条件 AC-ID，可重复")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" {
+		return a.fail(ExitUsage, "需要 --problem")
+	}
+	if err := validateEscapeFields(*rootCause, *escape, *escapeWhy); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	if strings.TrimSpace(*rootCause) == "" {
+		return a.fail(ExitUsage, "分析需要 --root-cause、--escape 和 --escape-why")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Stage != StageRetro {
+			return a.fail(ExitGate, "逃逸点分析是复盘与改进的内容"), nil
+		}
+		for _, ac := range acs {
+			if _, _, ok := findAC(proj, strings.TrimSpace(ac)); !ok {
+				return a.fail(ExitUsage, "没有验收条件 "+ac), nil
+			}
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		if err := analyzeProblem(root, pb, problemInput{
+			RootCause: *rootCause, Escape: *escape, EscapeWhy: *escapeWhy,
+			Source: *source, Report: *report, ACs: acs,
+		}); err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "analyze", Message: pb.ID + " " + pb.EscapePoint})
+		return ExitOK, a.payload(root, "change problem analyze", ch, proj, fp)
 	})
 }
 
@@ -1444,32 +1549,236 @@ func (a *app) problemVerify(args []string) int {
 		if pb == nil {
 			return a.fail(ExitUsage, "找不到问题"), nil
 		}
-		var failRun, passRun *CheckRun
-		for i := range ch.Runs {
-			r := &ch.Runs[i]
-			if r.Name != *check {
-				continue
-			}
-			if r.Status == "fail" {
-				failRun = r
-				passRun = nil
-			}
-			if r.Status == "pass" && failRun != nil && r.Ended.After(failRun.Ended) && ch.effective(*r, fp) == "pass" {
-				passRun = r
-			}
-		}
+		failRun, passRun := ch.scanFailPass(*check, fp)
 		if failRun == nil || passRun == nil {
 			return a.fail(ExitGate, "没有同一检查的旧失败和新通过记录，不能标成已验证修复"), nil
 		}
 		pb.FailRun = failRun.ID
 		pb.PassRun = passRun.ID
 		pb.VerifiedFixed = true
+		markCheckImprovements(pb, *check, failRun, passRun)
 		if err := saveLibraryProblem(root, pb); err != nil {
 			return a.fail(ExitInternal, err.Error()), nil
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "verify", Message: pb.ID + " " + *check})
 		return ExitOK, a.payload(root, "change problem verify", ch, proj, fp)
 	})
+}
+
+// problemImprove 把可复用经验登记为项目资产。kind=check 是确定性门禁，
+// 目标必须是已有检查；其余是提示类改进，不宣称具有强制力。
+func (a *app) problemImprove(args []string) int {
+	fs := flag.NewFlagSet("problem improve", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	kind := fs.String("kind", "", "check、ac_template、qa_checklist、test_pattern、risk_question 或 skill_hint")
+	target := fs.String("target", "", "已有检查名或模板名")
+	note := fs.String("note", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" || strings.TrimSpace(*kind) == "" || strings.TrimSpace(*target) == "" {
+		return a.fail(ExitUsage, "需要 --problem、--kind 和 --target")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Stage != StageRetro {
+			return a.fail(ExitGate, "登记改进资产是复盘与改进的内容"), nil
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		imp, err := addImprovement(root, &proj, ch, pb, *kind, *target, *note, fp)
+		if err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		msg := imp.ID + " " + imp.Kind + " " + imp.Target
+		if imp.Enforced {
+			msg += "（确定性门禁）"
+			if imp.Verified {
+				msg += "，已有对旧缺陷失败、对修复候选通过的证据"
+			} else {
+				msg += "，还要用 change problem verify 证明它能挡住旧失败"
+			}
+		} else {
+			msg += "（提示类改进，不具强制力；被后续变更应用才算验证）"
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "improve", Message: pb.ID + " " + msg})
+		return ExitOK, a.payload(root, "change problem improve", ch, proj, fp)
+	})
+}
+
+// problemApply 记录后续变更应用了一条改进。提示类改进靠后续应用验证；
+// 登记改进的变更不能自证。
+func (a *app) problemApply(args []string) int {
+	fs := flag.NewFlagSet("problem apply", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	impID := fs.String("improvement", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" || strings.TrimSpace(*impID) == "" {
+		return a.fail(ExitUsage, "需要 --problem 和 --improvement")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以应用改进"), nil
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		imp, err := applyImprovement(root, ch, pb, *impID)
+		if err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "apply", Message: pb.ID + " " + imp.ID + " " + imp.Target})
+		return ExitOK, a.payload(root, "change problem apply", ch, proj, fp)
+	})
+}
+
+// problemInfoView 是跨变更的问题库视图：出现次数、关联变更、晋升和验证
+// 状态分别记录，改进资产带强制力区分。
+type problemInfoView struct {
+	ID                  string            `json:"id"`
+	Title               string            `json:"title"`
+	Layer               string            `json:"layer"`
+	Symptom             string            `json:"symptom"`
+	Status              string            `json:"status"`
+	Scope               string            `json:"scope"`
+	Count               int               `json:"count"`
+	Changes             []string          `json:"changes,omitempty"`
+	Disposition         string            `json:"disposition,omitempty"`
+	RootCause           string            `json:"root_cause,omitempty"`
+	EscapePoint         string            `json:"escape_point,omitempty"`
+	EscapeWhy           string            `json:"escape_why,omitempty"`
+	Source              string            `json:"source,omitempty"`
+	Report              string            `json:"report,omitempty"`
+	VerifiedFixed       bool              `json:"verified_fixed"`
+	PromotedCheck       string            `json:"promoted_check,omitempty"`
+	PromotedRequirement string            `json:"promoted_requirement,omitempty"`
+	FailRun             string            `json:"fail_run,omitempty"`
+	PassRun             string            `json:"pass_run,omitempty"`
+	Improvements        []improvementView `json:"improvements,omitempty"`
+}
+
+type improvementView struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`
+	Target    string   `json:"target"`
+	Note      string   `json:"note,omitempty"`
+	Enforced  bool     `json:"enforced"`
+	Verified  bool     `json:"verified"`
+	VerifyHow string   `json:"verify_how,omitempty"`
+	AppliedTo []string `json:"applied_to,omitempty"`
+}
+
+func improvementViews(imps []Improvement) []improvementView {
+	var out []improvementView
+	for _, imp := range imps {
+		out = append(out, improvementView{
+			ID: imp.ID, Kind: imp.Kind, Target: imp.Target, Note: imp.Note,
+			Enforced: imp.Enforced, Verified: imp.Verified, VerifyHow: imp.VerifyHow,
+			AppliedTo: imp.AppliedTo,
+		})
+	}
+	return out
+}
+
+func problemInfoViews(libs []*LibraryProblem) []problemInfoView {
+	var out []problemInfoView
+	for _, pb := range libs {
+		var changes []string
+		for _, oc := range pb.Occurrences {
+			if !containsStr(changes, oc.ChangeID) {
+				changes = append(changes, oc.ChangeID)
+			}
+		}
+		out = append(out, problemInfoView{
+			ID: pb.ID, Title: pb.Title, Layer: pb.Layer, Symptom: pb.Symptom,
+			Status: pb.Status, Scope: pb.Scope, Count: pb.Count, Changes: changes,
+			Disposition: pb.Disposition, RootCause: pb.RootCause, EscapePoint: pb.EscapePoint,
+			EscapeWhy: pb.EscapeWhy, Source: pb.Source, Report: pb.Report,
+			VerifiedFixed: pb.VerifiedFixed, PromotedCheck: pb.PromotedCheck,
+			PromotedRequirement: pb.PromotedRequirement, FailRun: pb.FailRun, PassRun: pb.PassRun,
+			Improvements: improvementViews(pb.Improvements),
+		})
+	}
+	return out
+}
+
+// cmdProblems 是只读的问题库检索。list 列出全部（包括 change 范围）；
+// search 只检索 project 范围的问题，供创建相似变更时参考。
+func (a *app) cmdProblems(args []string) int {
+	if len(args) == 0 || (args[0] != "list" && args[0] != "search") {
+		return a.fail(ExitUsage, "用法：lauren problems list | problems search <关键词...>")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	libs, err := loadLibrary(root)
+	if err != nil {
+		return a.fail(ExitInternal, err.Error())
+	}
+	var matched []*LibraryProblem
+	if args[0] == "list" {
+		matched = libs
+	} else {
+		query := strings.Join(args[1:], " ")
+		if strings.TrimSpace(query) == "" {
+			return a.fail(ExitUsage, "problems search 需要关键词")
+		}
+		matched = searchProblems(libs, query)
+	}
+	views := problemInfoViews(matched)
+	if views == nil {
+		views = []problemInfoView{}
+	}
+	if a.json {
+		return a.emit(ExitOK, map[string]any{"ok": true, "command": "problems " + args[0], "problems": views})
+	}
+	if len(views) == 0 {
+		fmt.Fprintln(a.out, "没有匹配的问题")
+		return ExitOK
+	}
+	for _, v := range views {
+		fmt.Fprintf(a.out, "%s %s 次数=%d 状态=%s 范围=%s 已验证修复=%t\n", v.ID, v.Title, v.Count, v.Status, v.Scope, v.VerifiedFixed)
+		if v.EscapePoint != "" {
+			fmt.Fprintf(a.out, "  逃逸点: %s（%s）\n", v.EscapePoint, v.EscapeWhy)
+		}
+		for _, imp := range v.Improvements {
+			kind := "提示类，不具强制力"
+			if imp.Enforced {
+				kind = "确定性门禁"
+			}
+			fmt.Fprintf(a.out, "  改进: %s %s %s 已验证=%t（%s）\n", imp.Kind, imp.Target, kind, imp.Verified, imp.VerifyHow)
+		}
+	}
+	return ExitOK
 }
 
 func (a *app) cmdCheck(args []string) int {
@@ -1584,7 +1893,7 @@ func (a *app) cmdCheck(args []string) int {
 				}
 			}
 		}
-		if err := noteCheckFailures(root, &proj, ch, runs); err != nil {
+		if err := noteCheckFailures(root, &proj, ch, runs, fp); err != nil {
 			return err
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "check", Message: fmt.Sprintf("%s 运行 %d 项", env, len(runs))})
@@ -1612,7 +1921,7 @@ func blockedRun(spec CheckSpec, proj Project, env, note string) CheckRun {
 	}
 }
 
-func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) error {
+func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun, fp Fingerprint) error {
 	for _, r := range runs {
 		if r.Status != "fail" {
 			continue
@@ -1621,7 +1930,7 @@ func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) 
 			ch.Stage = StageBuild
 			if _, _, err := recordProblem(root, proj, ch, problemInput{
 				Title: r.Name + " 验收失败", Layer: r.Layer, Symptom: "验收检查失败", Actual: r.Note, Scope: "change",
-			}, false); err != nil {
+			}, fp, false); err != nil {
 				return err
 			}
 			ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "loop", Message: "验收失败，回到实现与自验"})
@@ -1630,7 +1939,7 @@ func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) 
 			ch.Stage = StageBuild
 			if _, _, err := recordProblem(root, proj, ch, problemInput{
 				Title: r.Name + " 发布读回失败", Layer: r.Layer, Symptom: "发布读回失败", Actual: "没有自动撤回共享环境", Scope: "change",
-			}, false); err != nil {
+			}, fp, false); err != nil {
 				return err
 			}
 			if ch.ReleaseHold != nil {
@@ -1771,15 +2080,25 @@ type envEvidenceView struct {
 }
 
 type problemView struct {
-	ID            string `json:"id"`
-	Summary       string `json:"summary"`
-	Disposition   string `json:"disposition"`
-	Reason        string `json:"reason"`
-	Scope         string `json:"scope"`
-	VerifiedFixed bool   `json:"verified_fixed"`
-	Count         int    `json:"count"`
-	Status        string `json:"status"`
-	PromotedCheck string `json:"promoted_check,omitempty"`
+	ID                  string            `json:"id"`
+	Summary             string            `json:"summary"`
+	Disposition         string            `json:"disposition"`
+	Reason              string            `json:"reason"`
+	Scope               string            `json:"scope"`
+	VerifiedFixed       bool              `json:"verified_fixed"`
+	Count               int               `json:"count"`
+	Status              string            `json:"status"`
+	PromotedCheck       string            `json:"promoted_check,omitempty"`
+	PromotedRequirement string            `json:"promoted_requirement,omitempty"`
+	RootCause           string            `json:"root_cause,omitempty"`
+	EscapePoint         string            `json:"escape_point,omitempty"`
+	EscapeWhy           string            `json:"escape_why,omitempty"`
+	ACs                 []string          `json:"acs,omitempty"`
+	Source              string            `json:"source,omitempty"`
+	Report              string            `json:"report,omitempty"`
+	FailRun             string            `json:"fail_run,omitempty"`
+	PassRun             string            `json:"pass_run,omitempty"`
+	Improvements        []improvementView `json:"improvements,omitempty"`
 }
 
 type redState struct {
@@ -2025,6 +2344,10 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 			ID: pb.ID, Summary: pb.Title, Disposition: pb.Disposition, Reason: pb.Reason,
 			Scope: pb.Scope, VerifiedFixed: ch.libraryVerified(pb, fp),
 			Count: pb.Count, Status: pb.Status, PromotedCheck: pb.PromotedCheck,
+			PromotedRequirement: pb.PromotedRequirement, RootCause: pb.RootCause,
+			EscapePoint: pb.EscapePoint, EscapeWhy: pb.EscapeWhy, ACs: pb.ACs,
+			Source: pb.Source, Report: pb.Report, FailRun: pb.FailRun, PassRun: pb.PassRun,
+			Improvements: improvementViews(pb.Improvements),
 		})
 	}
 	return p
@@ -2370,6 +2693,16 @@ func writeHuman(w io.Writer, p statusPayload) {
 		fmt.Fprintln(w, "问题:")
 		for _, pb := range p.Problems {
 			fmt.Fprintf(w, "  %s %s 次数=%d 状态=%s 已验证修复=%t 范围=%s\n", pb.ID, pb.Disposition, pb.Count, pb.Status, pb.VerifiedFixed, pb.Scope)
+			if pb.EscapePoint != "" {
+				fmt.Fprintf(w, "    根因: %s\n    逃逸点: %s（为何漏过: %s）\n", pb.RootCause, pb.EscapePoint, pb.EscapeWhy)
+			}
+			for _, imp := range pb.Improvements {
+				kind := "提示类，不具强制力"
+				if imp.Enforced {
+					kind = "确定性门禁"
+				}
+				fmt.Fprintf(w, "    改进: %s %s 已验证=%t（%s）\n", imp.Kind, imp.Target, imp.Verified, kind)
+			}
 		}
 	}
 	fmt.Fprintln(w, "下一合法动作:")

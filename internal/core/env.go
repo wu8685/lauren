@@ -333,7 +333,7 @@ func (c *Change) envGate(root string, req Requirement, fp Fingerprint) string {
 
 // noteEnvEvidence 把环境验证的失败记入公共问题库（反例），并在修复后
 // 复验通过时把链补全。第一次失败只记录，不晋升；处置仍发生在复盘。
-func noteEnvEvidence(root string, proj *Project, ch *Change, ev EnvEvidence) error {
+func noteEnvEvidence(root string, proj *Project, ch *Change, ev EnvEvidence, fp Fingerprint) error {
 	if ev.Result == EnvResultFail {
 		layer := "interaction"
 		if len(ev.AcceptanceIDs) > 0 {
@@ -344,7 +344,7 @@ func noteEnvEvidence(root string, proj *Project, ch *Change, ev EnvEvidence) err
 		pb, _, err := recordProblem(root, proj, ch, problemInput{
 			Title: ev.Scenario + " 环境验证失败", Layer: layer, Symptom: "真实环境验证失败",
 			Actual: ev.Note, Scope: "change",
-		}, false)
+		}, fp, false)
 		if err != nil {
 			return err
 		}
