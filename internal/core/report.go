@@ -100,6 +100,12 @@ func (c *Change) reportGate(root string, proj Project, req Requirement, spec *Ch
 	if rep == nil {
 		return "要求 " + req.ID + " 需要 QA 报告，还没有提交"
 	}
+	if rep.EvidenceGeneration != 0 && rep.EvidenceGeneration != c.EvidenceGeneration && !c.reportReused(req.ID) {
+		return "要求 " + req.ID + " 的 QA 报告属于修订前的 validation generation，只作归档"
+	}
+	if subject := c.subjectHash(); rep.Subject != "" && subject != "" && rep.Subject != subject && !c.reportReused(req.ID) {
+		return "要求 " + req.ID + " 的 QA 报告针对修订前的需求或方案，只作归档"
+	}
 	if fp.Kind != "ok" || rep.Fingerprint != fp.Hash {
 		return "要求 " + req.ID + " 的 QA 报告不属于当前候选"
 	}

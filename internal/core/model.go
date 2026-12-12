@@ -28,6 +28,12 @@ const (
 	IntentBranch     = "branch"
 	IntentNotCurrent = "not_in_current_iteration"
 
+	// 修订的影响策略。纯文案不动证据；实现细节和需求/不变量都会推进
+	// validation generation 并把变更带回适当阶段。
+	ImpactCopy           = "copy"
+	ImpactImplementation = "implementation"
+	ImpactInvariant      = "invariant"
+
 	GateSelf       = "self_verification"
 	GateAcceptance = "acceptance"
 	GateRelease    = "release"
@@ -105,27 +111,64 @@ type Policy struct {
 }
 
 type Change struct {
-	ID                 string        `json:"id"`
-	Goal               string        `json:"goal"`
-	Stage              string        `json:"stage"`
-	Status             string        `json:"status"`
-	Policy             Policy        `json:"policy"`
-	CatalogHash        string        `json:"catalog_hash"`
-	EvidenceGeneration int           `json:"evidence_generation"`
-	Artifacts          []Artifact    `json:"artifacts"`
-	Runs               []CheckRun    `json:"runs"`
-	Reports            []QAReport    `json:"reports,omitempty"`
-	Problems           []Problem     `json:"problems"`
-	Accepts            []Accept      `json:"accepts"`
-	DeclaredVersion    *VersionFact  `json:"declared_version,omitempty"`
-	Merge              *MergeRecord  `json:"merge,omitempty"`
-	ReleaseHold        *ReleaseHold  `json:"release_hold,omitempty"`
-	Block              *BlockInfo    `json:"block,omitempty"`
-	History            []Event       `json:"history"`
-	CreatedAt          time.Time     `json:"created_at"`
-	RedSkip            *RedSkip      `json:"red_skip,omitempty"`
-	Plan               *CheckPlan    `json:"plan,omitempty"`
-	PlanPending        *PlanProposal `json:"plan_pending,omitempty"`
+	ID                 string          `json:"id"`
+	Goal               string          `json:"goal"`
+	Stage              string          `json:"stage"`
+	Status             string          `json:"status"`
+	Policy             Policy          `json:"policy"`
+	CatalogHash        string          `json:"catalog_hash"`
+	EvidenceGeneration int             `json:"evidence_generation"`
+	Artifacts          []Artifact      `json:"artifacts"`
+	Runs               []CheckRun      `json:"runs"`
+	Reports            []QAReport      `json:"reports,omitempty"`
+	Problems           []Problem       `json:"problems"`
+	Accepts            []Accept        `json:"accepts"`
+	DeclaredVersion    *VersionFact    `json:"declared_version,omitempty"`
+	Merge              *MergeRecord    `json:"merge,omitempty"`
+	ReleaseHold        *ReleaseHold    `json:"release_hold,omitempty"`
+	Block              *BlockInfo      `json:"block,omitempty"`
+	History            []Event         `json:"history"`
+	CreatedAt          time.Time       `json:"created_at"`
+	RedSkip            *RedSkip        `json:"red_skip,omitempty"`
+	Plan               *CheckPlan      `json:"plan,omitempty"`
+	PlanPending        *PlanProposal   `json:"plan_pending,omitempty"`
+	Revisions          []Revision      `json:"revisions,omitempty"`
+	Reuses             []EvidenceReuse `json:"evidence_reuses,omitempty"`
+}
+
+// Revision 是一次显式的需求/方案修订。历史产物和证据只读保留；
+// 非纯文案修订会推进 validation generation，旧结论不能再放行。
+type Revision struct {
+	ID                  string    `json:"id"`
+	Revision            int       `json:"revision"`
+	Stage               string    `json:"stage"`
+	Impact              string    `json:"impact"`
+	Reason              string    `json:"reason"`
+	Trigger             string    `json:"trigger,omitempty"`
+	Supersedes          string    `json:"supersedes"`
+	Hash                string    `json:"hash"`
+	RequirementsChanged []string  `json:"requirements_changed,omitempty"`
+	InvariantsChanged   []string  `json:"design_invariants_changed,omitempty"`
+	Invalidated         []string  `json:"invalidated,omitempty"`
+	RetainedAsHistory   []string  `json:"retained_as_history,omitempty"`
+	ReusableAfterReview []string  `json:"reusable_after_review,omitempty"`
+	Generation          int       `json:"generation"`
+	At                  time.Time `json:"at"`
+}
+
+// EvidenceReuse 记录一条证据在影响分析和明确授权之后被复用到当前
+// validation generation。运行和报告本体不改写，复用只通过这条记录追溯。
+type EvidenceReuse struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Runs         []string  `json:"runs,omitempty"`
+	Requirements []string  `json:"requirements,omitempty"`
+	Analysis     string    `json:"analysis"`
+	RevisionID   string    `json:"revision_id"`
+	Revision     int       `json:"revision"`
+	Generation   int       `json:"generation"`
+	CatalogHash  string    `json:"catalog_hash,omitempty"`
+	At           time.Time `json:"at"`
 }
 
 type CheckPlan struct {
@@ -197,15 +240,17 @@ type RedSkip struct {
 }
 
 type QAReport struct {
-	ID             string    `json:"id"`
-	Requirement    string    `json:"requirement"`
-	Path           string    `json:"path"`
-	Digest         string    `json:"digest"`
-	Environment    string    `json:"environment"`
-	Fingerprint    string    `json:"fingerprint"`
-	SourceKind     string    `json:"source_kind"`
-	SourceVerified bool      `json:"source_verified"`
-	At             time.Time `json:"at"`
+	ID                 string    `json:"id"`
+	Requirement        string    `json:"requirement"`
+	Path               string    `json:"path"`
+	Digest             string    `json:"digest"`
+	Environment        string    `json:"environment"`
+	Fingerprint        string    `json:"fingerprint"`
+	SourceKind         string    `json:"source_kind"`
+	SourceVerified     bool      `json:"source_verified"`
+	EvidenceGeneration int       `json:"evidence_generation,omitempty"`
+	Subject            string    `json:"subject,omitempty"`
+	At                 time.Time `json:"at"`
 }
 
 type Problem struct {
