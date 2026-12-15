@@ -205,11 +205,10 @@ func (c *Change) acQA(root string, proj Project, req Requirement, ac AcceptanceC
 		switch {
 		case !f.revMatch:
 			f.note = "AC 已修订，QA 证据失效"
-		case rep.EvidenceGeneration != 0 && rep.EvidenceGeneration != c.EvidenceGeneration && !c.reportReused(req.ID):
-			// 与 reportGate 同一条规则：修订前的报告只作归档，不能充当 QA 腿。
-			f.note = "QA 报告属于修订前的 validation generation，只作归档"
-		case c.subjectHash() != "" && rep.Subject != "" && rep.Subject != c.subjectHash() && !c.reportReused(req.ID):
-			f.note = "QA 报告针对修订前的需求或方案，只作归档"
+		case c.reportRevisionGate(rep) != "":
+			// 与要求级门禁同一条规则：修订前的报告只作归档，逐项结论一起失效；
+			// 所有者授权的复用例外。
+			f.note = c.reportRevisionGate(rep)
 		case fp.Kind != "ok" || rep.Fingerprint != fp.Hash:
 			f.note = "QA 报告不属于当前候选"
 		case spec != nil && !envAccepted(*spec, proj, rep.Environment):

@@ -827,18 +827,56 @@ func TestCheckTimeout(t *testing.T) {
 		gitInit(t, dir)
 		must(t, dir, ExitOK, "change", "create", "--goal", "清理")
 		old := checkTimeoutUnit
-		checkTimeoutUnit = 300 * time.Millisecond
+		// 实际超时就是配置的 1 秒。更短的夹具超时（如 300ms）在负载高时
+		// 会在脚本完成 fork/exec 之前触发，pid 文件根本写不出来，把
+		// “环境慢”误判成“组清理失败”。1 秒对脚本启动是几十倍的余量。
+		checkTimeoutUnit = time.Second
 		t.Cleanup(func() { checkTimeoutUnit = old })
-		start := time.Now()
-		code, m, errb := runAt(t, dir, "check", "--name", "slow")
-		elapsed := time.Since(start)
-		if code != ExitCheck {
-			t.Fatalf("短超时应该失败: %d %s", code, errText(m, errb))
+		// 就绪握手：先确认子进程已经启动并写下 pid，再核对超时把它杀掉。
+		// 没有这一步，无法区分“组清理失败”和“脚本还没启动就被超时”。
+		type checkResult struct {
+			code int
+			m    map[string]any
+			errb string
 		}
-		if elapsed > 2*time.Second {
+		res := make(chan checkResult, 1)
+		start := time.Now()
+		go func() {
+			code, m, errb := runAt(t, dir, "check", "--name", "slow")
+			res <- checkResult{code, m, errb}
+		}()
+		deadline := time.After(15 * time.Second)
+		var r checkResult
+		ready := false
+		for !ready {
+			if _, err := os.Stat(pidPath); err == nil {
+				r = <-res
+				ready = true
+				continue
+			}
+			select {
+			case r = <-res:
+				// 结果先到时再核一次：子进程已在超时前启动、只是调度让
+				// 结果先返回的情况不算时序不成立。
+				if _, err := os.Stat(pidPath); err != nil {
+					t.Fatalf("超时先于脚本启动（%s），pid 文件不存在；环境过载时夹具时序不成立，不是组清理失败: %d %s",
+						time.Since(start), r.code, r.errb)
+				}
+				ready = true
+			case <-deadline:
+				t.Fatal("脚本 15 秒内没有启动并写下 pid，环境过载，无法核对组清理")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		elapsed := time.Since(start)
+		if r.code != ExitCheck {
+			t.Fatalf("短超时应该失败: %d %s", r.code, errText(r.m, r.errb))
+		}
+		// 上界只排除“等满了 sleep 30”，不是性能指标：负载高时允许更慢返回。
+		if elapsed > 15*time.Second {
 			t.Fatalf("超时后没有及时返回: %s", elapsed)
 		}
-		got := namedCheck(t, m, "slow")
+		got := namedCheck(t, r.m, "slow")
 		if got["effective_status"] != "fail" || got["timeout_seconds"].(float64) != 1 || !strings.Contains(got["note"].(string), "检查超时（1秒）") {
 			t.Fatalf("超时记录不对: %#v", got)
 		}
@@ -919,10 +957,13 @@ func reachBuild(t *testing.T, dir, goal string) {
 // 所以这里显式 off，只测同一环境的最新结果。
 func oneSelfProject(t *testing.T, dir string) {
 	t.Helper()
+	// check_timeout_seconds 给 30 秒余量：这些子测试断言的是最新结果门禁，
+	// 不是超时边界；1 秒的夹具在套件高负载时连 `exit 0` 的脚本都可能 spawn
+	// 不及时而被误判超时。故意测超时的子测试用 checkTimeoutUnit 压缩实际等待。
 	writeFile(t, filepath.Join(dir, "lauren.project.json"), `{
 	  "schema": 1,
 	  "environments": ["development", "integration", "staging", "production"],
-	  "defaults": {"environment": "development", "release_stage": "excluded", "artifact_level": "standard", "integration_branch": "main", "check_timeout_seconds": 1, "red_gate": "off"},
+	  "defaults": {"environment": "development", "release_stage": "excluded", "artifact_level": "standard", "integration_branch": "main", "check_timeout_seconds": 30, "red_gate": "off"},
 	  "checks": [
 	    {"name": "unit", "layer": "unit", "gate": "self_verification", "argv": ["./checks/unit.sh"], "required": true, "environments": ["development", "integration"]},
 	    {"name": "static", "layer": "static", "gate": "self_verification", "argv": ["./checks/static.sh"], "required": false, "environments": ["development"]}
@@ -1037,7 +1078,9 @@ func TestLatestResultGates(t *testing.T) {
 
 		writeFile(t, filepath.Join(dir, ".lauren", "runtime", "unit.sleep"), "1\n")
 		old := checkTimeoutUnit
-		checkTimeoutUnit = 200 * time.Millisecond
+		// 夹具默认 30 秒 × 50ms = 实际 1.5 秒超时，sleep 30 必被杀死；
+		// 1.5 秒对脚本启动有充足余量，不会像 1 秒夹具那样在负载高时误伤通过路径。
+		checkTimeoutUnit = 50 * time.Millisecond
 		t.Cleanup(func() { checkTimeoutUnit = old })
 		must(t, dir, ExitCheck, "check", "--name", "unit")
 		checkTimeoutUnit = old
