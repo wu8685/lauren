@@ -827,10 +827,13 @@ func TestCheckTimeout(t *testing.T) {
 		gitInit(t, dir)
 		must(t, dir, ExitOK, "change", "create", "--goal", "清理")
 		old := checkTimeoutUnit
-		// 实际超时就是配置的 1 秒。更短的夹具超时（如 300ms）在负载高时
-		// 会在脚本完成 fork/exec 之前触发，pid 文件根本写不出来，把
-		// “环境慢”误判成“组清理失败”。1 秒对脚本启动是几十倍的余量。
-		checkTimeoutUnit = time.Second
+		// 实际超时 = 配置 1 × 10s = 10 秒。超时钟从 runCheck 进入就算起
+		// （check.go 的 context.WithTimeout 在 cmd.Run 之前创建），包含
+		// 脚本的 fork/exec 和子进程 spawn；套件高负载时这段能超过 1 秒，
+		// 1 秒夹具会在子进程写下 pid 之前就把进程组杀掉，把“环境慢”
+		// 误判成“组清理失败”。10 秒给 spawn 留近一个数量级的余量，
+		// 仍远小于 sleep 30，不影响“超时打断等待”的断言。
+		checkTimeoutUnit = 10 * time.Second
 		t.Cleanup(func() { checkTimeoutUnit = old })
 		// 就绪握手：先确认子进程已经启动并写下 pid，再核对超时把它杀掉。
 		// 没有这一步，无法区分“组清理失败”和“脚本还没启动就被超时”。
@@ -872,8 +875,9 @@ func TestCheckTimeout(t *testing.T) {
 		if r.code != ExitCheck {
 			t.Fatalf("短超时应该失败: %d %s", r.code, errText(r.m, r.errb))
 		}
-		// 上界只排除“等满了 sleep 30”，不是性能指标：负载高时允许更慢返回。
-		if elapsed > 15*time.Second {
+		// 上界只排除“等满了 sleep 30”，不是性能指标：组清理正常时
+		// elapsed ≈ 10 秒超时 + WaitDelay 余量；负载高时允许更慢返回。
+		if elapsed > 20*time.Second {
 			t.Fatalf("超时后没有及时返回: %s", elapsed)
 		}
 		got := namedCheck(t, r.m, "slow")
@@ -888,8 +892,18 @@ func TestCheckTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := syscall.Kill(pid, 0); err == nil {
-			t.Fatalf("超时后子进程 %d 仍在", pid)
+		// SIGKILL 后子进程可能短暂处于僵尸态（等待 launchd 回收），
+		// kill(pid, 0) 对僵尸仍返回成功；轮询到 ESRCH 才算死透。
+		deadline2 := time.Now().Add(5 * time.Second)
+		for {
+			err := syscall.Kill(pid, 0)
+			if err == syscall.ESRCH {
+				break
+			}
+			if time.Now().After(deadline2) {
+				t.Fatalf("超时后子进程 %d 仍在（5 秒内未退出）", pid)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	})
 

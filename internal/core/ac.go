@@ -202,13 +202,14 @@ func (c *Change) acQA(root string, proj Project, req Requirement, ac AcceptanceC
 			continue
 		}
 		f := &acQAFinding{report: rep, result: result, reason: reason, revMatch: rep.ACRevisions[ac.ID] == rev}
+		// 与要求级门禁同一条规则：修订前的报告只作归档，逐项结论一起失效；
+		// 所有者授权的复用例外。
+		why := c.reportRevisionGate(rep)
 		switch {
 		case !f.revMatch:
 			f.note = "AC 已修订，QA 证据失效"
-		case c.reportRevisionGate(rep) != "":
-			// 与要求级门禁同一条规则：修订前的报告只作归档，逐项结论一起失效；
-			// 所有者授权的复用例外。
-			f.note = c.reportRevisionGate(rep)
+		case why != "":
+			f.note = why
 		case fp.Kind != "ok" || rep.Fingerprint != fp.Hash:
 			f.note = "QA 报告不属于当前候选"
 		case spec != nil && !envAccepted(*spec, proj, rep.Environment):
