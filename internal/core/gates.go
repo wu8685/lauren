@@ -258,6 +258,9 @@ func (c *Change) requirementMet(root string, req Requirement, proj Project, fp F
 	if why := c.reportGate(root, proj, req, spec, fp); why != "" {
 		return false, why
 	}
+	if why := c.envGate(root, req, fp); why != "" {
+		return false, why
+	}
 	return true, ""
 }
 
@@ -363,6 +366,9 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		if c.liveAccept("delivery", BindWorktree, fp.Hash) == nil {
 			bad = append(bad, "交付尚未被接受。检查通过不等于交付接受")
 		}
+		// 已导入交付清单时，推进前重新核对一致性：接受后发生的 rebase、
+		// 读回过期或清单漂移同样挡住推进，不能沿用接受时的旧结论。
+		bad = append(bad, c.deliveryGate(root, p, fp, time.Now().UTC())...)
 		if len(bad) > 0 {
 			return "", bad
 		}
@@ -393,6 +399,11 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		if len(bad) > 0 {
 			return "", bad
 		}
+		// 生产发布证据必须绑合入 SHA：交付清单里由分支 commit 构建的镜像
+		// 不能冒充合入 SHA 的生产发布，推进前再核对一次。
+		if bad := c.deliveryGate(root, p, fp, time.Now().UTC()); len(bad) > 0 {
+			return "", bad
+		}
 		return StageRetro, nil
 	case StageRetro:
 		var bad []string
@@ -405,6 +416,11 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 			}
 			if pb.Disposition == "" || strings.TrimSpace(pb.Reason) == "" {
 				bad = append(bad, "问题 "+pb.ID+" 还没有处置去向和理由")
+			}
+			// 复盘必须回答“哪个环节本可最早发现、为什么现有检查没拦住”，
+			// 不能只记录修复 diff。rejected 说明不是缺陷，免于分析。
+			if pb.Disposition != "rejected" && (pb.EscapePoint == "" || strings.TrimSpace(pb.EscapeWhy) == "" || strings.TrimSpace(pb.RootCause) == "") {
+				bad = append(bad, "问题 "+pb.ID+" 还没有根因和逃逸点分析。用 change problem analyze 记录技术根因、逃逸点分类和为什么现有检查没发现")
 			}
 		}
 		for _, pb := range c.Problems {
@@ -589,6 +605,31 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 	}
 	if c.Stage == StageRetro {
 		n = append(n, "记录问题处置")
+		for _, pb := range libs {
+			if pb != nil && pb.seenIn(c.ID) && pb.Disposition != "rejected" && (pb.EscapePoint == "" || pb.EscapeWhy == "") {
+				n = append(n, "补齐问题 "+pb.ID+" 的根因与逃逸点分析（change problem analyze）")
+			}
+		}
+	}
+	envWanted := false
+	for _, req := range p.Requirements {
+		if req.Required && len(req.EnvScenarios) > 0 {
+			envWanted = true
+			break
+		}
+	}
+	if envWanted {
+		n = append(n, "导入环境验证证据（change env record）")
+	}
+	// 点名需要刷新的具体交付对象，而不是笼统提示"交付不一致"。
+	if len(c.Delivery) > 0 {
+		for _, is := range c.deliveryIssues(root, p, fp, time.Now().UTC()) {
+			if is.Severity == deliveryBlocking {
+				n = append(n, "刷新交付状态 "+is.Object+"（"+is.Code+"）")
+			}
+		}
+	} else if c.Stage == StageAccept || c.Stage == StageRelease {
+		n = append(n, "导入交付一致性清单（change delivery import）")
 	}
 	if len(c.pendingReusable()) > 0 {
 		n = append(n, "复核并复用修订声明的可复用证据")

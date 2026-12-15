@@ -1,0 +1,1 @@
+{"goal":"支持 Replace 操作的取消语义","acceptance":["取消后资源收敛"],"baseline":"虚构编排器"}

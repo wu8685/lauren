@@ -273,6 +273,17 @@ func (p Project) promoteThreshold() int {
 
 const defaultCheckTimeoutSeconds int64 = 600
 
+// defaultDeliveryStaleSeconds 是外部交付状态读回的默认有效期。
+// 旧成功读回不能永久有效：超过这个时长就必须刷新，不能沿用旧摘要宣称通过。
+const defaultDeliveryStaleSeconds int64 = 86400
+
+func (p Project) deliveryStaleSeconds() int64 {
+	if p.Defaults.DeliveryStaleSeconds <= 0 {
+		return defaultDeliveryStaleSeconds
+	}
+	return p.Defaults.DeliveryStaleSeconds
+}
+
 // maxCheckTimeoutSeconds 是 time.Duration 能表示的最大整秒。再大就会在换算时溢出。
 var maxCheckTimeoutSeconds = int64(math.MaxInt64 / int64(time.Second))
 
@@ -330,6 +341,19 @@ func (p Project) validate() error {
 	case "", "off", "required":
 	default:
 		return fmt.Errorf("defaults.red_gate 只能是 off 或 required")
+	}
+	if err := validateTimeoutSeconds("defaults.delivery_stale_seconds", d.DeliveryStaleSeconds); err != nil {
+		return err
+	}
+	switch d.DeliveryReplacePolicy {
+	case "", "block", "warn":
+	default:
+		return fmt.Errorf("defaults.delivery_replace_policy 只能是 block 或 warn")
+	}
+	switch d.DeliveryUnreleasedPolicy {
+	case "", "block", "warn":
+	default:
+		return fmt.Errorf("defaults.delivery_unreleased_policy 只能是 block 或 warn")
 	}
 	for _, ch := range p.Checks {
 		switch ch.Gate {

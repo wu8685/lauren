@@ -30,7 +30,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		a.fail(ExitUsage, "用法：lauren init | init-worktree | change | check | status | history | next | session-context | host | skills")
+		a.fail(ExitUsage, "用法：lauren init | init-worktree | change | check | status | history | next | session-context | problems | host | skills")
 		return ExitUsage
 	}
 	switch rest[0] {
@@ -48,6 +48,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return a.cmdNext(rest[1:])
 	case "session-context":
 		return a.cmdSessionContext(rest[1:])
+	case "problems":
+		return a.cmdProblems(rest[1:])
 	case "host":
 		return a.cmdHost(rest[1:])
 	case "skills":
@@ -130,6 +132,7 @@ func (a *app) cmdInit(args []string) int {
 		Defaults: Defaults{
 			Environment: *env, ReleaseStage: *release, ArtifactLevel: *level, IntegrationBranch: *branch,
 			PromoteThreshold: 2, CheckTimeoutSeconds: defaultCheckTimeoutSeconds, RedGate: "required",
+			DeliveryStaleSeconds: defaultDeliveryStaleSeconds,
 		},
 		Checks: []CheckSpec{}, Requirements: []Requirement{},
 	}
@@ -180,7 +183,7 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|red|plan|evidence")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|delivery|red|plan|evidence")
 	}
 	switch args[0] {
 	case "create":
@@ -217,6 +220,10 @@ func (a *app) cmdChange(args []string) int {
 		return a.changeReport(args[1:])
 	case "ac":
 		return a.changeAC(args[1:])
+	case "env":
+		return a.changeEnv(args[1:])
+	case "delivery":
+		return a.changeDelivery(args[1:])
 	case "red":
 		return a.changeRed(args[1:])
 	case "plan":
@@ -396,6 +403,190 @@ func (a *app) changeAC(args []string) int {
 	})
 }
 
+func (a *app) changeEnv(args []string) int {
+	if len(args) == 0 || args[0] != "record" {
+		return a.fail(ExitUsage, "用法：lauren change env record --file <结构化报告.json> --source self|declared|external")
+	}
+	fs := flag.NewFlagSet("env record", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	file := fs.String("file", "", "")
+	source := fs.String("source", "", "self、declared 或 external")
+	if err := fs.Parse(args[1:]); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*file) == "" || !validSourceKind(*source) {
+		return a.fail(ExitUsage, "需要 --file 和 --source self|declared|external。来源只是声明，不会被标成已验证")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	rel, err := reportPathOK(proj, *file)
+	if err != nil {
+		return a.fail(ExitUsage, "结构化报告"+strings.TrimPrefix(err.Error(), "报告"))
+	}
+	in, err := envReportFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以记录环境验证证据"), nil
+		}
+		ev, err := validateEnvReport(root, proj, ch, fp, in)
+		if err != nil {
+			return a.fail(ExitGate, err.Error()), nil
+		}
+		ev.SourceKind = *source
+		ev.SourceVerified = false
+		// 先把 fail/pass 链接进问题库，成功后才把证据追加到变更上。
+		// 反过来会在问题库写盘失败时留下「变更已带证据、问题库缺记录」的部分状态。
+		if err := noteEnvEvidence(root, &proj, ch, ev, fp); err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		ch.EnvEvidence = append(ch.EnvEvidence, ev)
+		msg := ev.Scenario + " " + ev.Environment + " " + ev.Result + "（来源声明 " + *source + "，身份未验证）"
+		if ev.FixOf != "" {
+			msg += "。复验 " + ev.FixOf + " 发现的缺陷"
+		}
+		ch.History = append(ch.History, Event{At: ev.At, Kind: "env", Message: msg})
+		return ExitOK, a.payload(root, "change env record", ch, proj, fp)
+	})
+}
+
+func (a *app) changeDelivery(args []string) int {
+	if len(args) == 0 {
+		return a.fail(ExitUsage, "用法：lauren change delivery import|waive")
+	}
+	switch args[0] {
+	case "import":
+		return a.deliveryImport(args[1:])
+	case "waive":
+		return a.deliveryWaive(args[1:])
+	default:
+		return a.fail(ExitUsage, "未知 delivery 子命令 "+args[0])
+	}
+}
+
+// deliveryManifestFile 解析导入的交付一致性清单文件。
+func deliveryManifestFile(path string) (deliveryInput, error) {
+	var in deliveryInput
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return in, err
+	}
+	if len(b) > 256*1024 {
+		return in, fmt.Errorf("交付一致性清单超过 256KB")
+	}
+	if err := json.Unmarshal(b, &in); err != nil {
+		return in, fmt.Errorf("交付一致性清单不是 JSON：%w", err)
+	}
+	return in, nil
+}
+
+// deliveryImport 记录一份外部工具读回的交付状态。Lauren 不执行 merge、
+// push、部署或通知；清单的来源只是声明，不会被标成已验证。
+func (a *app) deliveryImport(args []string) int {
+	fs := flag.NewFlagSet("delivery import", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	file := fs.String("file", "", "")
+	source := fs.String("source", "", "self、declared 或 external")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*file) == "" || !validSourceKind(*source) {
+		return a.fail(ExitUsage, "需要 --file 和 --source self|declared|external。来源只是声明，不会被标成已验证")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	rel, err := reportPathOK(proj, *file)
+	if err != nil {
+		return a.fail(ExitUsage, "交付一致性清单"+strings.TrimPrefix(err.Error(), "报告"))
+	}
+	in, err := deliveryManifestFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以导入交付一致性清单"), nil
+		}
+		m, err := validateDeliveryManifest(root, rel, proj, ch, fp, in)
+		if err != nil {
+			return a.fail(ExitGate, err.Error()), nil
+		}
+		m.SourceKind = *source
+		m.SourceVerified = false
+		ch.Delivery = append(ch.Delivery, m)
+		ch.History = append(ch.History, Event{At: m.ImportedAt, Kind: "delivery-import",
+			Message: m.Path + " 候选 " + m.CandidateHead + "（来源声明 " + *source + "，身份未验证）"})
+		return ExitOK, a.payload(root, "change delivery import", ch, proj, fp)
+	})
+}
+
+// deliveryWaive 显式豁免一条未解决的阻断限制。豁免必须有来源、原因和范围，
+// 绑当时的候选指纹和 validation generation；任一变化后不再生效。
+func (a *app) deliveryWaive(args []string) int {
+	fs := flag.NewFlagSet("delivery waive", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	limitation := fs.String("limitation", "", "")
+	reason := fs.String("reason", "", "")
+	source := fs.String("source", "", "")
+	scope := fs.String("scope", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*limitation) == "" || strings.TrimSpace(*reason) == "" || strings.TrimSpace(*source) == "" || strings.TrimSpace(*scope) == "" {
+		return a.fail(ExitUsage, "豁免需要 --limitation、--reason、--source 和 --scope，不能默默放行")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以豁免交付限制"), nil
+		}
+		if fp.Kind != "ok" {
+			return a.fail(ExitGate, fp.Note), nil
+		}
+		m := ch.latestDelivery()
+		if m == nil {
+			return a.fail(ExitGate, "还没有导入交付一致性清单，没有可豁免的限制"), nil
+		}
+		var lim *DeliveryLimitation
+		for i := range m.Limitations {
+			if m.Limitations[i].ID == strings.TrimSpace(*limitation) {
+				lim = &m.Limitations[i]
+			}
+		}
+		if lim == nil {
+			return a.fail(ExitUsage, "最新清单里没有限制 "+*limitation), nil
+		}
+		if !lim.Blocking || lim.Resolved {
+			return a.fail(ExitGate, "只能豁免未解决的阻断限制。非阻断限制是警告，已解决的限制不再需要豁免"), nil
+		}
+		w := DeliveryWaiver{
+			ID: newID("dw-"), Limitation: lim.ID, Reason: strings.TrimSpace(*reason),
+			Source: strings.TrimSpace(*source), Scope: strings.TrimSpace(*scope),
+			Fingerprint: fp.Hash, Generation: ch.EvidenceGeneration, At: time.Now().UTC(),
+		}
+		ch.DeliveryWaivers = append(ch.DeliveryWaivers, w)
+		ch.History = append(ch.History, Event{At: w.At, Kind: "delivery-waive", Message: lim.ID + "：" + w.Reason})
+		return ExitOK, a.payload(root, "change delivery waive", ch, proj, fp)
+	})
+}
+
 func (a *app) changeRed(args []string) int {
 	if len(args) == 0 || args[0] != "skip" {
 		return a.fail(ExitUsage, "用法：lauren change red skip --reason ...")
@@ -506,11 +697,31 @@ func (a *app) changeCreate(args []string) int {
 	if err := createChange(root, &created); err != nil {
 		return a.fail(ExitUsage, err.Error())
 	}
+	// 创建相似变更时检索公共问题库，呈现相关历史问题和可选的验收场景。
+	// 这是提示，不是门禁；scope=change 的问题不进入检索。
+	libs, lerr := loadLibrary(root)
+	if lerr != nil {
+		return a.fail(ExitInternal, lerr.Error())
+	}
+	related := problemInfoViews(relatedProblems(libs, *goal))
 	if a.json {
-		return a.emit(ExitOK, map[string]any{"ok": true, "command": "change create", "id": created.ID, "stage": created.Stage, "policy": created.Policy})
+		m := map[string]any{"ok": true, "command": "change create", "id": created.ID, "stage": created.Stage, "policy": created.Policy}
+		if len(related) > 0 {
+			m["related_problems"] = related
+		}
+		return a.emit(ExitOK, m)
 	}
 	fmt.Fprintf(a.out, "变更 %s\n阶段: %s\n环境: %s\n发布阶段: %s\n产物级别: %s\n集成: %s %s\n",
 		created.ID, created.Stage, pol.Environment, pol.ReleaseStage, pol.ArtifactLevel, pol.IntegrationIntent, pol.IntegrationBranch)
+	if len(related) > 0 {
+		fmt.Fprintln(a.out, "相关历史问题（提示性，不是门禁）:")
+		for _, v := range related {
+			fmt.Fprintf(a.out, "  %s %s 次数=%d 逃逸点=%s\n", v.ID, v.Title, v.Count, v.EscapePoint)
+			for _, imp := range v.Improvements {
+				fmt.Fprintf(a.out, "    可选改进: %s %s 已验证=%t\n", imp.Kind, imp.Target, imp.Verified)
+			}
+		}
+	}
 	return ExitOK
 }
 
@@ -887,6 +1098,11 @@ func (a *app) changeAccept(args []string) int {
 			if len(refused) > 0 {
 				return a.fail(ExitGate, "高风险验收条件 "+strings.Join(refused, "、")+" 缺行为证据或独立 QA，不能显式接受交付。补齐证据，或 change ac waive 记录豁免"), nil
 			}
+			// 交付一致性：已导入清单时，候选不一致、读回过期或未豁免的阻断限制
+			// 不能显式接受交付；问题按对象点名，指出需要刷新的具体对象。
+			if bad := ch.deliveryGate(root, proj, fp, time.Now().UTC()); len(bad) > 0 {
+				return a.fail(ExitGate, "交付一致性检查未通过："+strings.Join(bad, "；")), nil
+			}
 			acc.BindKind = BindWorktree
 			acc.Fingerprint = fp.Hash
 		} else {
@@ -1103,15 +1319,21 @@ func isSHA(s string) bool {
 
 func (a *app) changeProblem(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change problem add|dispose|verify")
+		return a.fail(ExitUsage, "用法：lauren change problem add|analyze|dispose|verify|improve|apply")
 	}
 	switch args[0] {
 	case "add":
 		return a.problemAdd(args[1:])
+	case "analyze":
+		return a.problemAnalyze(args[1:])
 	case "dispose":
 		return a.problemDispose(args[1:])
 	case "verify":
 		return a.problemVerify(args[1:])
+	case "improve":
+		return a.problemImprove(args[1:])
+	case "apply":
+		return a.problemApply(args[1:])
 	default:
 		return a.fail(ExitUsage, "未知 problem 子命令")
 	}
@@ -1135,6 +1357,13 @@ func (a *app) problemAdd(args []string) int {
 	reason := fs.String("reason", "", "")
 	defense := fs.String("defense", "", "")
 	scope := fs.String("scope", "project", "")
+	rootCause := fs.String("root-cause", "", "技术根因")
+	escape := fs.String("escape", "", "流程逃逸点分类")
+	escapeWhy := fs.String("escape-why", "", "为什么现有检查没有发现")
+	source := fs.String("source", "", "发现来源，如 cluster_qa")
+	report := fs.String("report", "", "原始报告引用")
+	var acs listArgs
+	fs.Var(&acs, "ac", "关联的验收条件 AC-ID，可重复")
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
@@ -1155,16 +1384,26 @@ func (a *app) problemAdd(args []string) int {
 	if *scope != "project" && *scope != "change" {
 		return a.fail(ExitUsage, "适用范围只能是 project 或 change，不会自动变成全局规则")
 	}
+	if err := validateEscapeFields(*rootCause, *escape, *escapeWhy); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
 	root, _ := a.projectRoot()
 	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
 		if ch.Stage != StageRetro {
 			return a.fail(ExitGate, "记录问题是复盘与改进的内容"), nil
 		}
+		for _, ac := range acs {
+			if _, _, ok := findAC(proj, strings.TrimSpace(ac)); !ok {
+				return a.fail(ExitUsage, "没有验收条件 "+ac), nil
+			}
+		}
 		pb, promoted, err := recordProblem(root, &proj, ch, problemInput{
 			Title: *title, Layer: *layer, Symptom: *symptom, Repro: *repro, Expected: *expected, Actual: *actual,
 			Detail: *detail, Defense: *defense, TargetCheck: *target, Scope: *scope, Note: *note,
 			Disposition: *disp, Reason: *reason,
-		}, true)
+			RootCause: *rootCause, Escape: *escape, EscapeWhy: *escapeWhy, Source: *source, Report: *report,
+			ACs: acs,
+		}, fp, true)
 		if err != nil {
 			return a.fail(ExitUsage, err.Error()), nil
 		}
@@ -1174,6 +1413,66 @@ func (a *app) problemAdd(args []string) int {
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "problem", Message: pb.ID + " count=" + fmt.Sprint(pb.Count)})
 		return ExitOK, a.payload(root, "change problem add", ch, proj, fp)
+	})
+}
+
+// problemAnalyze 记录技术根因、流程逃逸点和“为什么现有检查没有发现”。
+// 没有这段分析的复盘不能关闭。
+func (a *app) problemAnalyze(args []string) int {
+	fs := flag.NewFlagSet("problem analyze", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	rootCause := fs.String("root-cause", "", "技术根因")
+	escape := fs.String("escape", "", "流程逃逸点分类")
+	escapeWhy := fs.String("escape-why", "", "为什么现有检查没有发现")
+	source := fs.String("source", "", "发现来源")
+	report := fs.String("report", "", "原始报告引用")
+	var acs listArgs
+	fs.Var(&acs, "ac", "关联的验收条件 AC-ID，可重复")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" {
+		return a.fail(ExitUsage, "需要 --problem")
+	}
+	if err := validateEscapeFields(*rootCause, *escape, *escapeWhy); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	if strings.TrimSpace(*rootCause) == "" {
+		return a.fail(ExitUsage, "分析需要 --root-cause、--escape 和 --escape-why")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Stage != StageRetro {
+			return a.fail(ExitGate, "逃逸点分析是复盘与改进的内容"), nil
+		}
+		for _, ac := range acs {
+			if _, _, ok := findAC(proj, strings.TrimSpace(ac)); !ok {
+				return a.fail(ExitUsage, "没有验收条件 "+ac), nil
+			}
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		if err := analyzeProblem(root, pb, problemInput{
+			RootCause: *rootCause, Escape: *escape, EscapeWhy: *escapeWhy,
+			Source: *source, Report: *report, ACs: acs,
+		}); err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "analyze", Message: pb.ID + " " + pb.EscapePoint})
+		return ExitOK, a.payload(root, "change problem analyze", ch, proj, fp)
 	})
 }
 
@@ -1250,32 +1549,236 @@ func (a *app) problemVerify(args []string) int {
 		if pb == nil {
 			return a.fail(ExitUsage, "找不到问题"), nil
 		}
-		var failRun, passRun *CheckRun
-		for i := range ch.Runs {
-			r := &ch.Runs[i]
-			if r.Name != *check {
-				continue
-			}
-			if r.Status == "fail" {
-				failRun = r
-				passRun = nil
-			}
-			if r.Status == "pass" && failRun != nil && r.Ended.After(failRun.Ended) && ch.effective(*r, fp) == "pass" {
-				passRun = r
-			}
-		}
+		failRun, passRun := ch.scanFailPass(*check, fp)
 		if failRun == nil || passRun == nil {
 			return a.fail(ExitGate, "没有同一检查的旧失败和新通过记录，不能标成已验证修复"), nil
 		}
 		pb.FailRun = failRun.ID
 		pb.PassRun = passRun.ID
 		pb.VerifiedFixed = true
+		markCheckImprovements(pb, *check, failRun, passRun)
 		if err := saveLibraryProblem(root, pb); err != nil {
 			return a.fail(ExitInternal, err.Error()), nil
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "verify", Message: pb.ID + " " + *check})
 		return ExitOK, a.payload(root, "change problem verify", ch, proj, fp)
 	})
+}
+
+// problemImprove 把可复用经验登记为项目资产。kind=check 是确定性门禁，
+// 目标必须是已有检查；其余是提示类改进，不宣称具有强制力。
+func (a *app) problemImprove(args []string) int {
+	fs := flag.NewFlagSet("problem improve", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	kind := fs.String("kind", "", "check、ac_template、qa_checklist、test_pattern、risk_question 或 skill_hint")
+	target := fs.String("target", "", "已有检查名或模板名")
+	note := fs.String("note", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" || strings.TrimSpace(*kind) == "" || strings.TrimSpace(*target) == "" {
+		return a.fail(ExitUsage, "需要 --problem、--kind 和 --target")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Stage != StageRetro {
+			return a.fail(ExitGate, "登记改进资产是复盘与改进的内容"), nil
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		imp, err := addImprovement(root, &proj, ch, pb, *kind, *target, *note, fp)
+		if err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		msg := imp.ID + " " + imp.Kind + " " + imp.Target
+		if imp.Enforced {
+			msg += "（确定性门禁）"
+			if imp.Verified {
+				msg += "，已有对旧缺陷失败、对修复候选通过的证据"
+			} else {
+				msg += "，还要用 change problem verify 证明它能挡住旧失败"
+			}
+		} else {
+			msg += "（提示类改进，不具强制力；被后续变更应用才算验证）"
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "improve", Message: pb.ID + " " + msg})
+		return ExitOK, a.payload(root, "change problem improve", ch, proj, fp)
+	})
+}
+
+// problemApply 记录后续变更应用了一条改进。提示类改进靠后续应用验证；
+// 登记改进的变更不能自证。
+func (a *app) problemApply(args []string) int {
+	fs := flag.NewFlagSet("problem apply", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	pid := fs.String("problem", "", "")
+	impID := fs.String("improvement", "", "")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if *pid == "" || strings.TrimSpace(*impID) == "" {
+		return a.fail(ExitUsage, "需要 --problem 和 --improvement")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以应用改进"), nil
+		}
+		libs, err := loadLibrary(root)
+		if err != nil {
+			return a.fail(ExitInternal, err.Error()), nil
+		}
+		var pb *LibraryProblem
+		for _, item := range libs {
+			if item.ID == *pid {
+				pb = item
+			}
+		}
+		if pb == nil {
+			return a.fail(ExitUsage, "找不到问题"), nil
+		}
+		imp, err := applyImprovement(root, ch, pb, *impID)
+		if err != nil {
+			return a.fail(ExitUsage, err.Error()), nil
+		}
+		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "apply", Message: pb.ID + " " + imp.ID + " " + imp.Target})
+		return ExitOK, a.payload(root, "change problem apply", ch, proj, fp)
+	})
+}
+
+// problemInfoView 是跨变更的问题库视图：出现次数、关联变更、晋升和验证
+// 状态分别记录，改进资产带强制力区分。
+type problemInfoView struct {
+	ID                  string            `json:"id"`
+	Title               string            `json:"title"`
+	Layer               string            `json:"layer"`
+	Symptom             string            `json:"symptom"`
+	Status              string            `json:"status"`
+	Scope               string            `json:"scope"`
+	Count               int               `json:"count"`
+	Changes             []string          `json:"changes,omitempty"`
+	Disposition         string            `json:"disposition,omitempty"`
+	RootCause           string            `json:"root_cause,omitempty"`
+	EscapePoint         string            `json:"escape_point,omitempty"`
+	EscapeWhy           string            `json:"escape_why,omitempty"`
+	Source              string            `json:"source,omitempty"`
+	Report              string            `json:"report,omitempty"`
+	VerifiedFixed       bool              `json:"verified_fixed"`
+	PromotedCheck       string            `json:"promoted_check,omitempty"`
+	PromotedRequirement string            `json:"promoted_requirement,omitempty"`
+	FailRun             string            `json:"fail_run,omitempty"`
+	PassRun             string            `json:"pass_run,omitempty"`
+	Improvements        []improvementView `json:"improvements,omitempty"`
+}
+
+type improvementView struct {
+	ID        string   `json:"id"`
+	Kind      string   `json:"kind"`
+	Target    string   `json:"target"`
+	Note      string   `json:"note,omitempty"`
+	Enforced  bool     `json:"enforced"`
+	Verified  bool     `json:"verified"`
+	VerifyHow string   `json:"verify_how,omitempty"`
+	AppliedTo []string `json:"applied_to,omitempty"`
+}
+
+func improvementViews(imps []Improvement) []improvementView {
+	var out []improvementView
+	for _, imp := range imps {
+		out = append(out, improvementView{
+			ID: imp.ID, Kind: imp.Kind, Target: imp.Target, Note: imp.Note,
+			Enforced: imp.Enforced, Verified: imp.Verified, VerifyHow: imp.VerifyHow,
+			AppliedTo: imp.AppliedTo,
+		})
+	}
+	return out
+}
+
+func problemInfoViews(libs []*LibraryProblem) []problemInfoView {
+	var out []problemInfoView
+	for _, pb := range libs {
+		var changes []string
+		for _, oc := range pb.Occurrences {
+			if !containsStr(changes, oc.ChangeID) {
+				changes = append(changes, oc.ChangeID)
+			}
+		}
+		out = append(out, problemInfoView{
+			ID: pb.ID, Title: pb.Title, Layer: pb.Layer, Symptom: pb.Symptom,
+			Status: pb.Status, Scope: pb.Scope, Count: pb.Count, Changes: changes,
+			Disposition: pb.Disposition, RootCause: pb.RootCause, EscapePoint: pb.EscapePoint,
+			EscapeWhy: pb.EscapeWhy, Source: pb.Source, Report: pb.Report,
+			VerifiedFixed: pb.VerifiedFixed, PromotedCheck: pb.PromotedCheck,
+			PromotedRequirement: pb.PromotedRequirement, FailRun: pb.FailRun, PassRun: pb.PassRun,
+			Improvements: improvementViews(pb.Improvements),
+		})
+	}
+	return out
+}
+
+// cmdProblems 是只读的问题库检索。list 列出全部（包括 change 范围）；
+// search 只检索 project 范围的问题，供创建相似变更时参考。
+func (a *app) cmdProblems(args []string) int {
+	if len(args) == 0 || (args[0] != "list" && args[0] != "search") {
+		return a.fail(ExitUsage, "用法：lauren problems list | problems search <关键词...>")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	libs, err := loadLibrary(root)
+	if err != nil {
+		return a.fail(ExitInternal, err.Error())
+	}
+	var matched []*LibraryProblem
+	if args[0] == "list" {
+		matched = libs
+	} else {
+		query := strings.Join(args[1:], " ")
+		if strings.TrimSpace(query) == "" {
+			return a.fail(ExitUsage, "problems search 需要关键词")
+		}
+		matched = searchProblems(libs, query)
+	}
+	views := problemInfoViews(matched)
+	if views == nil {
+		views = []problemInfoView{}
+	}
+	if a.json {
+		return a.emit(ExitOK, map[string]any{"ok": true, "command": "problems " + args[0], "problems": views})
+	}
+	if len(views) == 0 {
+		fmt.Fprintln(a.out, "没有匹配的问题")
+		return ExitOK
+	}
+	for _, v := range views {
+		fmt.Fprintf(a.out, "%s %s 次数=%d 状态=%s 范围=%s 已验证修复=%t\n", v.ID, v.Title, v.Count, v.Status, v.Scope, v.VerifiedFixed)
+		if v.EscapePoint != "" {
+			fmt.Fprintf(a.out, "  逃逸点: %s（%s）\n", v.EscapePoint, v.EscapeWhy)
+		}
+		for _, imp := range v.Improvements {
+			kind := "提示类，不具强制力"
+			if imp.Enforced {
+				kind = "确定性门禁"
+			}
+			fmt.Fprintf(a.out, "  改进: %s %s %s 已验证=%t（%s）\n", imp.Kind, imp.Target, kind, imp.Verified, imp.VerifyHow)
+		}
+	}
+	return ExitOK
 }
 
 func (a *app) cmdCheck(args []string) int {
@@ -1390,7 +1893,7 @@ func (a *app) cmdCheck(args []string) int {
 				}
 			}
 		}
-		if err := noteCheckFailures(root, &proj, ch, runs); err != nil {
+		if err := noteCheckFailures(root, &proj, ch, runs, fp); err != nil {
 			return err
 		}
 		ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "check", Message: fmt.Sprintf("%s 运行 %d 项", env, len(runs))})
@@ -1418,7 +1921,7 @@ func blockedRun(spec CheckSpec, proj Project, env, note string) CheckRun {
 	}
 }
 
-func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) error {
+func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun, fp Fingerprint) error {
 	for _, r := range runs {
 		if r.Status != "fail" {
 			continue
@@ -1427,7 +1930,7 @@ func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) 
 			ch.Stage = StageBuild
 			if _, _, err := recordProblem(root, proj, ch, problemInput{
 				Title: r.Name + " 验收失败", Layer: r.Layer, Symptom: "验收检查失败", Actual: r.Note, Scope: "change",
-			}, false); err != nil {
+			}, fp, false); err != nil {
 				return err
 			}
 			ch.History = append(ch.History, Event{At: time.Now().UTC(), Kind: "loop", Message: "验收失败，回到实现与自验"})
@@ -1436,7 +1939,7 @@ func noteCheckFailures(root string, proj *Project, ch *Change, runs []CheckRun) 
 			ch.Stage = StageBuild
 			if _, _, err := recordProblem(root, proj, ch, problemInput{
 				Title: r.Name + " 发布读回失败", Layer: r.Layer, Symptom: "发布读回失败", Actual: "没有自动撤回共享环境", Scope: "change",
-			}, false); err != nil {
+			}, fp, false); err != nil {
 				return err
 			}
 			if ch.ReleaseHold != nil {
@@ -1548,16 +2051,54 @@ type reportView struct {
 	Added          []string `json:"added_scenarios,omitempty"`
 }
 
+type envEvidenceView struct {
+	ID              string    `json:"id"`
+	Scenario        string    `json:"scenario"`
+	AcceptanceIDs   []string  `json:"acceptance_ids"`
+	Environment     string    `json:"environment"`
+	Cluster         string    `json:"cluster"`
+	Namespace       string    `json:"namespace"`
+	Object          string    `json:"object"`
+	ImageDigest     string    `json:"image_digest,omitempty"`
+	ImageRef        string    `json:"image_ref,omitempty"`
+	RolloutVersion  string    `json:"rollout_version,omitempty"`
+	Ready           bool      `json:"ready"`
+	Result          string    `json:"result"`
+	EffectiveStatus string    `json:"effective_status"`
+	Cleanup         string    `json:"cleanup"`
+	TempResources   []string  `json:"temp_resources,omitempty"`
+	Unverified      []string  `json:"unverified,omitempty"`
+	FixOf           string    `json:"fix_of,omitempty"`
+	Note            string    `json:"note,omitempty"`
+	ReportPath      string    `json:"report_path"`
+	ReportFresh     bool      `json:"report_fresh"`
+	CandidateHead   string    `json:"candidate_head"`
+	SourceKind      string    `json:"source_kind"`
+	SourceVerified  bool      `json:"source_verified"`
+	Generation      int       `json:"generation"`
+	At              time.Time `json:"at"`
+}
+
 type problemView struct {
-	ID            string `json:"id"`
-	Summary       string `json:"summary"`
-	Disposition   string `json:"disposition"`
-	Reason        string `json:"reason"`
-	Scope         string `json:"scope"`
-	VerifiedFixed bool   `json:"verified_fixed"`
-	Count         int    `json:"count"`
-	Status        string `json:"status"`
-	PromotedCheck string `json:"promoted_check,omitempty"`
+	ID                  string            `json:"id"`
+	Summary             string            `json:"summary"`
+	Disposition         string            `json:"disposition"`
+	Reason              string            `json:"reason"`
+	Scope               string            `json:"scope"`
+	VerifiedFixed       bool              `json:"verified_fixed"`
+	Count               int               `json:"count"`
+	Status              string            `json:"status"`
+	PromotedCheck       string            `json:"promoted_check,omitempty"`
+	PromotedRequirement string            `json:"promoted_requirement,omitempty"`
+	RootCause           string            `json:"root_cause,omitempty"`
+	EscapePoint         string            `json:"escape_point,omitempty"`
+	EscapeWhy           string            `json:"escape_why,omitempty"`
+	ACs                 []string          `json:"acs,omitempty"`
+	Source              string            `json:"source,omitempty"`
+	Report              string            `json:"report,omitempty"`
+	FailRun             string            `json:"fail_run,omitempty"`
+	PassRun             string            `json:"pass_run,omitempty"`
+	Improvements        []improvementView `json:"improvements,omitempty"`
 }
 
 type redState struct {
@@ -1612,34 +2153,36 @@ type facts struct {
 }
 
 type statusPayload struct {
-	OK              bool           `json:"ok"`
-	Command         string         `json:"command"`
-	ID              string         `json:"id,omitempty"`
-	Goal            string         `json:"goal,omitempty"`
-	Stage           string         `json:"stage,omitempty"`
-	Status          string         `json:"status,omitempty"`
-	Policy          *Policy        `json:"policy,omitempty"`
-	Block           string         `json:"block,omitempty"`
-	Candidate       Fingerprint    `json:"candidate,omitempty"`
-	Merge           *MergeRecord   `json:"merge,omitempty"`
-	ReleaseHold     bool           `json:"release_hold,omitempty"`
-	DeclaredVersion *VersionFact   `json:"declared_version,omitempty"`
-	ToolVersion     *VersionFact   `json:"tool_version,omitempty"`
-	Facts           *facts         `json:"facts,omitempty"`
-	Generation      int            `json:"generation"`
-	Revision        *revisionView  `json:"revision,omitempty"`
-	Reuses          []reuseView    `json:"evidence_reuses,omitempty"`
-	Red             *redState      `json:"red,omitempty"`
-	Checks          []checkView    `json:"checks,omitempty"`
-	Problems        []problemView  `json:"problems,omitempty"`
-	Reports         []reportView   `json:"reports,omitempty"`
-	Next            []string       `json:"next,omitempty"`
-	PlanPending     *PlanProposal  `json:"plan_pending,omitempty"`
-	ACCoverage      []acView       `json:"ac_coverage,omitempty"`
-	Workspace       *workspaceView `json:"workspace,omitempty"`
-	PlanView        *planView      `json:"plan_view,omitempty"`
-	History         []Event        `json:"history,omitempty"`
-	Trust           string         `json:"trust,omitempty"`
+	OK              bool              `json:"ok"`
+	Command         string            `json:"command"`
+	ID              string            `json:"id,omitempty"`
+	Goal            string            `json:"goal,omitempty"`
+	Stage           string            `json:"stage,omitempty"`
+	Status          string            `json:"status,omitempty"`
+	Policy          *Policy           `json:"policy,omitempty"`
+	Block           string            `json:"block,omitempty"`
+	Candidate       Fingerprint       `json:"candidate,omitempty"`
+	Merge           *MergeRecord      `json:"merge,omitempty"`
+	ReleaseHold     bool              `json:"release_hold,omitempty"`
+	DeclaredVersion *VersionFact      `json:"declared_version,omitempty"`
+	ToolVersion     *VersionFact      `json:"tool_version,omitempty"`
+	Facts           *facts            `json:"facts,omitempty"`
+	Generation      int               `json:"generation"`
+	Revision        *revisionView     `json:"revision,omitempty"`
+	Reuses          []reuseView       `json:"evidence_reuses,omitempty"`
+	Red             *redState         `json:"red,omitempty"`
+	Checks          []checkView       `json:"checks,omitempty"`
+	Problems        []problemView     `json:"problems,omitempty"`
+	Reports         []reportView      `json:"reports,omitempty"`
+	EnvEvidence     []envEvidenceView `json:"env_evidence,omitempty"`
+	Delivery        *deliveryView     `json:"delivery,omitempty"`
+	Next            []string          `json:"next,omitempty"`
+	PlanPending     *PlanProposal     `json:"plan_pending,omitempty"`
+	ACCoverage      []acView          `json:"ac_coverage,omitempty"`
+	Workspace       *workspaceView    `json:"workspace,omitempty"`
+	PlanView        *planView         `json:"plan_view,omitempty"`
+	History         []Event           `json:"history,omitempty"`
+	Trust           string            `json:"trust,omitempty"`
 }
 
 func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint) statusPayload {
@@ -1760,7 +2303,38 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 			ACVerified: rep.ACVerified, ACUncovered: rep.ACUncovered, Added: rep.Added,
 		})
 	}
+	// 环境证据每个（场景、环境）只展示最新一条；更早的留在变更里不展示。
+	envSeen := map[string]bool{}
+	for i := len(ch.EnvEvidence) - 1; i >= 0; i-- {
+		ev := ch.EnvEvidence[i]
+		key := ev.Scenario + "@" + ev.Environment
+		if envSeen[key] {
+			continue
+		}
+		envSeen[key] = true
+		fresh, why := envReportFresh(root, ev)
+		note := ev.Note
+		if !fresh {
+			if note != "" {
+				note += "；"
+			}
+			note += why
+		}
+		p.EnvEvidence = append([]envEvidenceView{{
+			ID: ev.ID, Scenario: ev.Scenario, AcceptanceIDs: ev.AcceptanceIDs,
+			Environment: ev.Environment, Cluster: ev.Cluster, Namespace: ev.Namespace,
+			Object:      ev.ObjectKind + "/" + ev.ObjectName,
+			ImageDigest: ev.Workload.ImageDigest, ImageRef: ev.Workload.ImageRef,
+			RolloutVersion: ev.Workload.RolloutVersion, Ready: ev.Workload.Ready,
+			Result: ev.Result, EffectiveStatus: ch.envEffective(ev, fp),
+			Cleanup: ev.Cleanup, TempResources: ev.TempResources, Unverified: ev.Unverified,
+			FixOf: ev.FixOf, Note: note, ReportPath: ev.ReportPath, ReportFresh: fresh,
+			CandidateHead: ev.CandidateHead, SourceKind: ev.SourceKind, SourceVerified: false,
+			Generation: ev.EvidenceGeneration, At: ev.At,
+		}}, p.EnvEvidence...)
+	}
 	p.Red = &redState{Required: proj.redRequired(), Recorded: ch.redRecorded()}
+	p.Delivery = ch.buildDeliveryView(root, proj, fp, time.Now().UTC())
 	if ch.RedSkip != nil && strings.TrimSpace(ch.RedSkip.Reason) != "" {
 		p.Red.Skipped = true
 		p.Red.SkipReason = ch.RedSkip.Reason
@@ -1770,6 +2344,10 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 			ID: pb.ID, Summary: pb.Title, Disposition: pb.Disposition, Reason: pb.Reason,
 			Scope: pb.Scope, VerifiedFixed: ch.libraryVerified(pb, fp),
 			Count: pb.Count, Status: pb.Status, PromotedCheck: pb.PromotedCheck,
+			PromotedRequirement: pb.PromotedRequirement, RootCause: pb.RootCause,
+			EscapePoint: pb.EscapePoint, EscapeWhy: pb.EscapeWhy, ACs: pb.ACs,
+			Source: pb.Source, Report: pb.Report, FailRun: pb.FailRun, PassRun: pb.PassRun,
+			Improvements: improvementViews(pb.Improvements),
 		})
 	}
 	return p
@@ -2036,10 +2614,95 @@ func writeHuman(w io.Writer, p statusPayload) {
 			}
 		}
 	}
+	if len(p.EnvEvidence) > 0 {
+		fmt.Fprintln(w, "环境验证证据（非生产，不冒充生产发布读回）:")
+		for _, ev := range p.EnvEvidence {
+			fmt.Fprintf(w, "  %s %s %s %s@%s/%s 结果=%s 有效=%s 清理=%s 来源声明=%s 已验证=%t\n",
+				ev.ID, ev.Scenario, strings.Join(ev.AcceptanceIDs, ","), ev.Environment, ev.Cluster, ev.Namespace,
+				ev.Result, ev.EffectiveStatus, ev.Cleanup, ev.SourceKind, ev.SourceVerified)
+			img := ev.ImageDigest
+			if img == "" {
+				img = ev.ImageRef
+			}
+			fmt.Fprintf(w, "    镜像=%s rollout=%s ready=%t 候选=%s 报告=%s 摘要仍匹配=%t\n",
+				img, ev.RolloutVersion, ev.Ready, ev.CandidateHead, ev.ReportPath, ev.ReportFresh)
+			if len(ev.Unverified) > 0 {
+				fmt.Fprintf(w, "    未验证项: %s\n", strings.Join(ev.Unverified, "、"))
+			}
+			if ev.Cleanup == CleanupBlocked {
+				fmt.Fprintf(w, "    清理被阻断，不是“场景及清理全部完成”: %s\n", strings.Join(ev.TempResources, "、"))
+			}
+			if ev.FixOf != "" {
+				fmt.Fprintf(w, "    复验修复: %s\n", ev.FixOf)
+			}
+			if ev.Note != "" {
+				fmt.Fprintf(w, "    %s\n", ev.Note)
+			}
+		}
+	}
+	if p.Delivery != nil {
+		dv := p.Delivery
+		fmt.Fprintln(w, "交付一致性清单（来源只是声明，读回有有效期）:")
+		fmt.Fprintf(w, "  候选=%s 读回时间=%s 新鲜=%t 一致=%t 来源声明=%s 已验证=%t\n",
+			dv.CandidateHead, dv.ReadAt.Format(time.RFC3339), dv.Fresh, dv.Consistent, dv.SourceKind, dv.SourceVerified)
+		if dv.FreshNote != "" {
+			fmt.Fprintf(w, "    %s\n", dv.FreshNote)
+		}
+		if dv.PR != nil {
+			fmt.Fprintf(w, "  PR: %s#%s %s→%s head=%s base=%s 合并性=%s CI=%s reviewer=%s 已合并=%t",
+				dv.PR.Repo, dv.PR.Number, dv.PR.SourceBranch, dv.PR.TargetBranch,
+				dv.PR.HeadSHA, dv.PR.BaseSHA, dv.PR.Mergeable, dv.PR.CI, dv.PR.Reviews, dv.PR.Merged)
+			if dv.PR.MergedSHA != "" {
+				fmt.Fprintf(w, " 合入=%s", dv.PR.MergedSHA)
+			}
+			fmt.Fprintln(w)
+		}
+		for _, dep := range dv.Dependencies {
+			replace := ""
+			if dep.Replace {
+				replace = " 临时replace=是"
+			}
+			fmt.Fprintf(w, "  依赖: %s %s PR=%s release=%s 引用=%s%s\n",
+				dep.ID, dep.Repo, dep.PR, dep.ReleaseTag, dep.ReferencedVersion, replace)
+		}
+		for _, b := range dv.Builds {
+			img := b.ImageDigest
+			if img == "" {
+				img = b.ImageRef
+			}
+			fmt.Fprintf(w, "  构建: %s pipeline=%s 源=%s 镜像=%s 结果=%s\n", b.ID, b.Pipeline, b.SourceCommit, img, b.Result)
+		}
+		for _, d := range dv.Deployments {
+			img := d.ImageDigest
+			if img == "" {
+				img = d.ImageRef
+			}
+			fmt.Fprintf(w, "  部署: %s %s@%s/%s 镜像=%s rollout=%s ready=%t\n",
+				d.ID, d.Environment, d.Cluster, d.Namespace, img, d.RolloutVersion, d.Ready)
+		}
+		for _, lim := range dv.Limitations {
+			fmt.Fprintf(w, "  限制: %s %s 阻断=%t 已解决=%t 已豁免=%t %s\n",
+				lim.ID, lim.Kind, lim.Blocking, lim.Resolved, lim.Waived, lim.Description)
+		}
+		for _, is := range dv.Issues {
+			fmt.Fprintf(w, "  一致性问题: %s %s %s\n", is.Severity, is.Code, is.Object)
+			fmt.Fprintf(w, "    %s\n", is.Detail)
+		}
+	}
 	if len(p.Problems) > 0 {
 		fmt.Fprintln(w, "问题:")
 		for _, pb := range p.Problems {
 			fmt.Fprintf(w, "  %s %s 次数=%d 状态=%s 已验证修复=%t 范围=%s\n", pb.ID, pb.Disposition, pb.Count, pb.Status, pb.VerifiedFixed, pb.Scope)
+			if pb.EscapePoint != "" {
+				fmt.Fprintf(w, "    根因: %s\n    逃逸点: %s（为何漏过: %s）\n", pb.RootCause, pb.EscapePoint, pb.EscapeWhy)
+			}
+			for _, imp := range pb.Improvements {
+				kind := "提示类，不具强制力"
+				if imp.Enforced {
+					kind = "确定性门禁"
+				}
+				fmt.Fprintf(w, "    改进: %s %s 已验证=%t（%s）\n", imp.Kind, imp.Target, imp.Verified, kind)
+			}
 		}
 	}
 	fmt.Fprintln(w, "下一合法动作:")
