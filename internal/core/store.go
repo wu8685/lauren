@@ -355,6 +355,23 @@ func (p Project) validate() error {
 	default:
 		return fmt.Errorf("defaults.delivery_unreleased_policy 只能是 block 或 warn")
 	}
+	if p.DesignReview != nil {
+		switch p.DesignReview.Mode {
+		case DesignReviewRequired, DesignReviewAdvisory:
+		default:
+			return fmt.Errorf("design_review.mode 只能是 required 或 advisory")
+		}
+		seen := map[string]bool{}
+		for _, tr := range p.DesignReview.Triggers {
+			if strings.TrimSpace(tr) == "" {
+				return fmt.Errorf("design_review.triggers 不能含空字符串")
+			}
+			if seen[tr] {
+				return fmt.Errorf("design_review.triggers 重复 %s", tr)
+			}
+			seen[tr] = true
+		}
+	}
 	for _, ch := range p.Checks {
 		switch ch.Gate {
 		case GateSelf, GateAcceptance, GateRelease:

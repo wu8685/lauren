@@ -318,10 +318,30 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		if why := c.revisionBarrier(StagePlan); why != "" {
 			return "", []string{why}
 		}
+		// 启用强制设计审查时，声明命中触发项的高风险新增缺论证不能离开方案阶段。
+		// advisory 模式只在 next/status 提示，不阻塞。
+		if designReviewEnabled(p) && p.DesignReview.Mode == DesignReviewRequired {
+			if gaps := designReviewGaps(body, p); len(gaps) > 0 {
+				return "", gaps
+			}
+		}
 		return StageBuild, nil
 	case StageBuild:
 		if why := c.revisionBarrier(StageBuild); why != "" {
 			return "", []string{why}
+		}
+		// 方案声明了 design.scope 时，实现不能超出声明范围。漂移由文件事实驱动，
+		// 只改 summary 文本不能消除；处置是回退越界改动，或修订方案扩大声明。
+		// scope 漂移是方案自己声明范围的事实核对，不受 mode 软化：advisory 只软化
+		// 「缺项论证」门禁（见 StagePlan 分支），两种 mode 的漂移都阻塞。
+		if drift, baseErr := c.scopeDrift(root, p); baseErr != "" {
+			return "", []string{baseErr}
+		} else if len(drift) > 0 {
+			bad := make([]string, 0, len(drift))
+			for _, f := range drift {
+				bad = append(bad, "实现超出方案 design.scope 声明的范围："+f+"。回退该改动，或用 change revise --stage 制定方案 --impact implementation 修订方案扩大声明范围")
+			}
+			return "", bad
 		}
 		if fp.Kind != "ok" {
 			return "", []string{fp.Note}
@@ -584,6 +604,30 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 	}
 	if stageIndex(c.Stage) > 0 {
 		n = append(n, "申请回退")
+	}
+	// 点名设计审查的具体缺项与范围漂移，而不是笼统提示"补文档"。
+	// advisory 模式的提示不冒充强制门禁：只列项，不影响推进。
+	if designReviewEnabled(p) {
+		if c.Stage == StagePlan {
+			if body, ok := c.latestBody(StagePlan); ok {
+				hint := "补齐设计审查："
+				if p.DesignReview.Mode == DesignReviewAdvisory {
+					hint = "设计审查缺项（advisory，不阻塞）："
+				}
+				for _, gap := range designReviewGaps(body, p) {
+					n = append(n, hint+gap)
+				}
+			}
+		}
+		if c.Stage == StageBuild {
+			if drift, baseErr := c.scopeDrift(root, p); baseErr != "" {
+				n = append(n, "修复范围对照基线："+baseErr)
+			} else {
+				for _, f := range drift {
+					n = append(n, "处置范围漂移："+f+"（回退改动，或修订方案扩大 design.scope 声明）")
+				}
+			}
+		}
 	}
 	if c.Stage == StageAccept {
 		n = append(n, "记录交付接受")
