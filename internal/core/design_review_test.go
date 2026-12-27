@@ -230,10 +230,7 @@ func TestDesignReviewReviseExpandsScopeClearsDrift(t *testing.T) {
 	if st["generation"].(float64) <= genBefore {
 		t.Fatalf("修订应推进 generation: %v -> %v", genBefore, st["generation"])
 	}
-	dr, ok := st["design_review"].(map[string]any)
-	if !ok {
-		t.Fatalf("status 应有 design_review 视图: %v", st)
-	}
+	dr := designReviewViewOf(t, st)
 	d, _ := dr["scope_drift"].([]any)
 	if len(d) != 1 || d[0].(string) != "ops/job.yaml" {
 		t.Fatalf("只有被新 allow 覆盖的漂移应消除，ops/job.yaml 应继续点名: %v", d)
@@ -244,7 +241,7 @@ func TestDesignReviewReviseExpandsScopeClearsDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	st = must(t, dir, ExitOK, "status")
-	dr = st["design_review"].(map[string]any)
+	dr = designReviewViewOf(t, st)
 	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
 		t.Fatalf("回退越界改动后漂移应清空: %v", d)
 	}
@@ -309,7 +306,7 @@ func TestDesignReviewScopeBaselineUnresolvable(t *testing.T) {
 	}
 	// status 视图同样给出基线异常原因，不是静默空漂移。
 	st := must(t, dir, ExitOK, "status")
-	dr := st["design_review"].(map[string]any)
+	dr := designReviewViewOf(t, st)
 	if s, _ := dr["scope_baseline_error"].(string); !strings.Contains(s, "基线") {
 		t.Fatalf("status 视图应给出 scope_baseline_error: %v", dr)
 	}
@@ -359,10 +356,7 @@ func TestDesignReviewAdvisoryMode(t *testing.T) {
 	}
 	// 推进后缺项仍可在 status 视图追溯。
 	st = must(t, dir, ExitOK, "status")
-	dr, ok := st["design_review"].(map[string]any)
-	if !ok {
-		t.Fatalf("status 应有 design_review 视图: %v", st)
-	}
+	dr := designReviewViewOf(t, st)
 	if dr["mode"] != "advisory" {
 		t.Fatalf("mode=%v", dr["mode"])
 	}
@@ -501,14 +495,14 @@ func TestDesignReviewScopeDenyWins(t *testing.T) {
 
 	writeFile(t, filepath.Join(dir, "internal", "a", "x.go"), "package a\n")
 	st := must(t, dir, ExitOK, "status")
-	dr := st["design_review"].(map[string]any)
+	dr := designReviewViewOf(t, st)
 	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
 		t.Fatalf("allow 范围内不应漂移: %v", d)
 	}
 
 	writeFile(t, filepath.Join(dir, "internal", "gen", "x.go"), "package gen\n")
 	st = must(t, dir, ExitOK, "status")
-	dr = st["design_review"].(map[string]any)
+	dr = designReviewViewOf(t, st)
 	d, _ := dr["scope_drift"].([]any)
 	if len(d) != 1 || d[0].(string) != "internal/gen/x.go" {
 		t.Fatalf("deny 应压过 allow: %v", d)
@@ -527,10 +521,21 @@ func TestDesignReviewScopeDenyOnly(t *testing.T) {
 
 	writeFile(t, filepath.Join(dir, "anywhere", "x.go"), "package anywhere\n")
 	st := must(t, dir, ExitOK, "status")
-	dr := st["design_review"].(map[string]any)
+	dr := designReviewViewOf(t, st)
 	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
 		t.Fatalf("只声明 deny 时未命中路径不应漂移: %v", d)
 	}
+}
+
+// designReviewViewOf 取 status 的 design_review 视图；缺失时报显式断言失败，
+// 不让调用方撞上 nil 类型断言 panic（消融 A3 摘除视图时按断言失败枚举）。
+func designReviewViewOf(t *testing.T, st map[string]any) map[string]any {
+	t.Helper()
+	dr, ok := st["design_review"].(map[string]any)
+	if !ok {
+		t.Fatalf("status 应有 design_review 视图: %v", st)
+	}
+	return dr
 }
 
 // driftListed 报告 status 输出的 design_review.scope_drift 是否点名了 want。
@@ -655,7 +660,7 @@ func TestDesignReviewAdvisoryScopeDriftBlocks(t *testing.T) {
 		t.Fatalf("advisory 模式下 scope 漂移仍应阻塞并点名: %s", msg)
 	}
 	st := must(t, dir, ExitOK, "status")
-	dr := st["design_review"].(map[string]any)
+	dr := designReviewViewOf(t, st)
 	if dr["mode"] != "advisory" {
 		t.Fatalf("mode=%v", dr["mode"])
 	}
