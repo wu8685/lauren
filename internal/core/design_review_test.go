@@ -199,7 +199,9 @@ func TestDesignReviewScopeDriftBlocksBuild(t *testing.T) {
 }
 
 // Green 用例 7：scope 漂移后用 change revise --impact implementation 扩大声明范围，
-// 证据失效、漂移消除。
+// 证据失效、被新 allow 覆盖的漂移消除；不被新 allow 覆盖的既有越界文件继续点名。
+// 与 TestDesignReviewReviseWithoutScopeExpansionKeepsDrift 互为对照：这里漂移能消除
+// 靠的是声明范围真的扩大，不是修订动作本身重新冻结基线。
 func TestDesignReviewReviseExpandsScopeClearsDrift(t *testing.T) {
 	dir := t.TempDir()
 	designProject(t, dir, "required")
@@ -211,13 +213,16 @@ func TestDesignReviewReviseExpandsScopeClearsDrift(t *testing.T) {
 	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
 
 	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	writeFile(t, filepath.Join(dir, "ops", "job.yaml"), "replicas: 2\n")
 	_, m, errb := runAt(t, dir, "change", "advance")
 	if msg := errText(m, errb); !strings.Contains(msg, "internal/b/x.go") {
 		t.Fatalf("前置条件：应存在漂移: %s", msg)
 	}
 	genBefore := must(t, dir, ExitOK, "status")["generation"].(float64)
 
-	writePlan(t, dir, "plan2.json", `{"scope":{"allow":["internal/a/**","internal/b/**"]}}`)
+	// 修订只把 internal/b/** 纳入声明：internal/b/x.go 的漂移消除，
+	// ops/job.yaml 不在新 allow 里，必须继续点名。
+	writePlan(t, dir, "plan2.json", `{"scope":{"allow":["internal/a/**","internal/b/**","artifacts/**"]}}`)
 	must(t, dir, ExitOK, "change", "revise", "--stage", StagePlan,
 		"--artifact", "artifacts/plan2.json", "--reason", "实现需要扩展范围",
 		"--impact", "implementation", "--trigger", "停止顺序依赖 internal/b 的辅助函数")
@@ -229,10 +234,21 @@ func TestDesignReviewReviseExpandsScopeClearsDrift(t *testing.T) {
 	if !ok {
 		t.Fatalf("status 应有 design_review 视图: %v", st)
 	}
-	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
-		t.Fatalf("扩大声明范围后漂移应消除: %v", d)
+	d, _ := dr["scope_drift"].([]any)
+	if len(d) != 1 || d[0].(string) != "ops/job.yaml" {
+		t.Fatalf("只有被新 allow 覆盖的漂移应消除，ops/job.yaml 应继续点名: %v", d)
 	}
-	// 推进失败只能是因为没跑检查，不能再是漂移。
+
+	// 回退未被覆盖的越界改动后漂移才清空。
+	if err := os.Remove(filepath.Join(dir, "ops", "job.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	st = must(t, dir, ExitOK, "status")
+	dr = st["design_review"].(map[string]any)
+	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
+		t.Fatalf("回退越界改动后漂移应清空: %v", d)
+	}
+	// 推进失败只能是因为没跑检查或修订屏障，不能再是漂移。
 	_, m, errb = runAt(t, dir, "change", "advance")
 	if msg := errText(m, errb); strings.Contains(msg, "internal/b/x.go") || strings.Contains(msg, "范围") {
 		t.Fatalf("修订后不应再报漂移: %s", msg)
@@ -290,6 +306,12 @@ func TestDesignReviewScopeBaselineUnresolvable(t *testing.T) {
 	msg = errText(m2, errb)
 	if !strings.Contains(msg, "基线") {
 		t.Fatalf("基线无法解析应报缺失原因: %s", msg)
+	}
+	// status 视图同样给出基线异常原因，不是静默空漂移。
+	st := must(t, dir, ExitOK, "status")
+	dr := st["design_review"].(map[string]any)
+	if s, _ := dr["scope_baseline_error"].(string); !strings.Contains(s, "基线") {
+		t.Fatalf("status 视图应给出 scope_baseline_error: %v", dr)
 	}
 
 	// HeadSHA 为空（如无提交时冻结）：只对照冻结后的未提交变化。
@@ -508,5 +530,187 @@ func TestDesignReviewScopeDenyOnly(t *testing.T) {
 	dr := st["design_review"].(map[string]any)
 	if d, _ := dr["scope_drift"].([]any); len(d) != 0 {
 		t.Fatalf("只声明 deny 时未命中路径不应漂移: %v", d)
+	}
+}
+
+// driftListed 报告 status 输出的 design_review.scope_drift 是否点名了 want。
+func driftListed(st map[string]any, want string) bool {
+	dr, _ := st["design_review"].(map[string]any)
+	list, _ := dr["scope_drift"].([]any)
+	for _, d := range list {
+		if s, _ := d.(string); s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// scopeBaselineRaw 读取 state.json 里的 scope_baseline，用于断言基线是否被改动。
+func scopeBaselineRaw(t *testing.T, dir string) string {
+	t.Helper()
+	m := must(t, dir, ExitOK, "status")
+	cid := m["id"].(string)
+	raw, err := os.ReadFile(filepath.Join(dir, ".lauren", "runtime", "changes", cid, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := json.Marshal(state["scope_baseline"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(sb)
+}
+
+// 对照测试（review 阻断项）：change revise 不扩大声明范围时，漂移不能靠修订动作
+// 重新冻结基线来消除。越界文件无论未提交还是已提交，修订后都必须继续被点名，
+// 直到被回退或被新 allow 覆盖。
+func TestDesignReviewReviseWithoutScopeExpansionKeepsDrift(t *testing.T) {
+	dir := t.TempDir()
+	designProject(t, dir, "required")
+	gitInit(t, dir)
+	walkToPlan(t, dir)
+	writePlan(t, dir, "plan.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+
+	// 未提交的越界改动。
+	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	_, m, errb := runAt(t, dir, "change", "advance")
+	if msg := errText(m, errb); !strings.Contains(msg, "internal/b/x.go") {
+		t.Fatalf("前置条件：应存在漂移: %s", msg)
+	}
+
+	// 用完全相同的 allow 修订方案：漂移不能消除。
+	writePlan(t, dir, "plan-same.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "revise", "--stage", StagePlan,
+		"--artifact", "artifacts/plan-same.json", "--reason", "确认声明范围不变",
+		"--impact", "implementation", "--trigger", "评审意见确认无需扩范围")
+	st := must(t, dir, ExitOK, "status")
+	if !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("不扩大声明范围的修订不应消除未提交漂移: %v", st["design_review"])
+	}
+	// 按修订重新提交实现产物后，推进仍被同一漂移阻塞。
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+	_, m, errb = runAt(t, dir, "change", "advance")
+	if msg := errText(m, errb); !strings.Contains(msg, "internal/b/x.go") {
+		t.Fatalf("修订后推进仍应被同一漂移阻塞: %s", msg)
+	}
+
+	// 回退（删除未提交的越界文件）后漂移消除，证明基线不是卡死状态。
+	if err := os.Remove(filepath.Join(dir, "internal", "b", "x.go")); err != nil {
+		t.Fatal(err)
+	}
+	if st = must(t, dir, ExitOK, "status"); driftListed(st, "internal/b/x.go") {
+		t.Fatalf("回退越界改动后漂移应消除: %v", st["design_review"])
+	}
+
+	// 越界文件已提交时同样不能靠修订消除。
+	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "-c", "user.email=dev@example.com", "-c", "user.name=dev", "commit", "-m", "add b")
+	if st = must(t, dir, ExitOK, "status"); !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("前置条件：越界文件提交后应存在漂移: %v", st["design_review"])
+	}
+	writePlan(t, dir, "plan-same2.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "revise", "--stage", StagePlan,
+		"--artifact", "artifacts/plan-same2.json", "--reason", "仍不扩大声明范围",
+		"--impact", "implementation", "--trigger", "评审意见确认无需扩范围")
+	st = must(t, dir, ExitOK, "status")
+	if !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("越界文件已提交时，不扩大声明范围的修订不应消除漂移: %v", st["design_review"])
+	}
+
+	// 提交回退（删除越界文件）后漂移消除。
+	runGit(t, dir, "rm", "-q", "internal/b/x.go")
+	runGit(t, dir, "-c", "user.email=dev@example.com", "-c", "user.name=dev", "commit", "-m", "revert b")
+	st = must(t, dir, ExitOK, "status")
+	if driftListed(st, "internal/b/x.go") {
+		t.Fatalf("提交回退后漂移应消除: %v", st["design_review"])
+	}
+}
+
+// advisory 软化的是「缺项论证」门禁；scope 漂移是方案自己声明范围的事实核对，
+// 不受 mode 软化，两种模式都阻塞离开实现与自验（docs/v0.1.md 与 spec §3.3 的语义）。
+func TestDesignReviewAdvisoryScopeDriftBlocks(t *testing.T) {
+	dir := t.TempDir()
+	designProject(t, dir, "advisory")
+	gitInit(t, dir)
+	walkToPlan(t, dir)
+	writePlan(t, dir, "plan.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	m := must(t, dir, ExitOK, "change", "advance")
+	if m["stage"] != StageBuild {
+		t.Fatalf("advisory 无漂移时应放行: %v", m["stage"])
+	}
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+
+	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	_, m, errb := runAt(t, dir, "change", "advance")
+	if msg := errText(m, errb); !strings.Contains(msg, "internal/b/x.go") {
+		t.Fatalf("advisory 模式下 scope 漂移仍应阻塞并点名: %s", msg)
+	}
+	st := must(t, dir, ExitOK, "status")
+	dr := st["design_review"].(map[string]any)
+	if dr["mode"] != "advisory" {
+		t.Fatalf("mode=%v", dr["mode"])
+	}
+	if !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("advisory 的 status 视图应同样点名漂移: %v", dr)
+	}
+}
+
+// copy（纯文案）修订不重新冻结基线：基线逐字节不变，既有漂移继续点名。
+func TestDesignReviewCopyReviseKeepsScopeBaseline(t *testing.T) {
+	dir := t.TempDir()
+	designProject(t, dir, "required")
+	gitInit(t, dir)
+	walkToPlan(t, dir)
+	writePlan(t, dir, "plan.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+
+	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	baseBefore := scopeBaselineRaw(t, dir)
+	writePlan(t, dir, "plan-copy.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "revise", "--stage", StagePlan,
+		"--artifact", "artifacts/plan-copy.json", "--reason", "只修订文案", "--impact", "copy")
+
+	if baseAfter := scopeBaselineRaw(t, dir); baseAfter != baseBefore {
+		t.Fatalf("copy 修订不应改动基线:\n前 %s\n后 %s", baseBefore, baseAfter)
+	}
+	if st := must(t, dir, ExitOK, "status"); !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("copy 修订后既有漂移应继续点名: %v", st["design_review"])
+	}
+}
+
+// 空 HEAD 基线（首次提交前冻结）：冻结后创建并提交的越界文件不能漏报。
+// 冻结时不存在的 HEAD 意味着 HEAD 跟踪的全部文件都是冻结后的已提交变化。
+func TestDesignReviewEmptyHeadBaselineCommittedDrift(t *testing.T) {
+	dir := t.TempDir()
+	designProject(t, dir, "required")
+	runGit(t, dir, "init", "-b", "main") // 不提交：方案在首个提交之前冻结
+	walkToPlan(t, dir)
+	writePlan(t, dir, "plan.json", `{"scope":{"allow":["internal/a/**","artifacts/**"]}}`)
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/plan.json")
+	must(t, dir, ExitOK, "change", "advance")
+	must(t, dir, ExitOK, "change", "submit", "--artifact", "artifacts/impl.json")
+
+	// 冻结后才创建的越界文件，随首个提交进入仓库，工作区干净。
+	writeFile(t, filepath.Join(dir, "internal", "b", "x.go"), "package b\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "-c", "user.email=dev@example.com", "-c", "user.name=dev", "commit", "-m", "init")
+	st := must(t, dir, ExitOK, "status")
+	if !driftListed(st, "internal/b/x.go") {
+		t.Fatalf("空 HEAD 基线下，冻结后提交的越界文件应被点名: %v", st["design_review"])
+	}
+	_, m, errb := runAt(t, dir, "change", "advance")
+	if msg := errText(m, errb); !strings.Contains(msg, "internal/b/x.go") {
+		t.Fatalf("空 HEAD 基线下，冻结后提交的越界文件应阻塞推进: %s", msg)
 	}
 }

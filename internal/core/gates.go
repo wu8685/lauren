@@ -332,6 +332,8 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		}
 		// 方案声明了 design.scope 时，实现不能超出声明范围。漂移由文件事实驱动，
 		// 只改 summary 文本不能消除；处置是回退越界改动，或修订方案扩大声明。
+		// scope 漂移是方案自己声明范围的事实核对，不受 mode 软化：advisory 只软化
+		// 「缺项论证」门禁（见 StagePlan 分支），两种 mode 的漂移都阻塞。
 		if drift, baseErr := c.scopeDrift(root, p); baseErr != "" {
 			return "", []string{baseErr}
 		} else if len(drift) > 0 {

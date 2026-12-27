@@ -315,9 +315,10 @@ func (a *app) changeRevise(args []string) int {
 		supersedes := prev.Revisions[len(prev.Revisions)-1].Hash
 		ch.addArtifact(*stage, canon)
 		// 方案修订即重新冻结候选基线：扩大 design.scope 是漂移的显式处置。
+		// 重新冻结只豁免匹配新 scope 的未提交改动，不把既有越界改动洗进基线。
 		// copy（纯文案）修订不重新冻结范围，保留旧基线。
 		if *stage == StagePlan && designReviewEnabled(proj) && (ch.ScopeBaseline == nil || *impact != ImpactCopy) {
-			ch.ScopeBaseline = captureScopeBaseline(root, proj)
+			ch.ScopeBaseline = refreezeScopeBaseline(root, proj, ch.ScopeBaseline, designScopeFromBody(m))
 		}
 		now := time.Now().UTC()
 		rev := Revision{

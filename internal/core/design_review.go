@@ -209,8 +209,7 @@ func (sc *designScope) drift(path string) bool {
 }
 
 // captureScopeBaseline 记录方案冻结时的候选基线：当时的 HEAD 与未提交改动清单。
-// 冻结时已存在的未提交改动属于基线，之后不再报漂移。基线随方案产物重新冻结：
-// submit 和修订方案都会重记，copy 修订保留旧基线（纯文案不重新冻结范围）。
+// 冻结时已存在的未提交改动属于基线，之后不再报漂移。
 func captureScopeBaseline(root string, proj Project) *ScopeBaseline {
 	b := &ScopeBaseline{At: time.Now().UTC()}
 	head, err := gitOut(root, "rev-parse", "HEAD")
@@ -227,13 +226,57 @@ func captureScopeBaseline(root string, proj Project) *ScopeBaseline {
 	}
 	for _, ent := range entries {
 		p := filepath.ToSlash(ent.path)
-		if ignoredCandidate(p, proj) || p == "lauren.project.json" {
+		if !scopeCandidate(p, proj) {
 			continue
 		}
 		b.Dirty = append(b.Dirty, p)
 	}
 	sort.Strings(b.Dirty)
 	return b
+}
+
+// refreezeScopeBaseline 在方案重新提交或修订时重新冻结候选基线。
+// 首次冻结（无旧基线）记录当时的全部未提交改动。之后重新冻结保留旧基线
+// HEAD，只有匹配新 scope 的未提交改动才并入豁免清单；不匹配新 scope 的既有
+// 越界改动不并入，继续报漂移，直到被回退或被新 allow 覆盖——否则任何方案
+// 修订都会把已发生的越界改动洗进基线，漂移被修订动作本身静默消除，
+// design.scope 声明从此与事实脱节。旧基线 HEAD 无法解析（reset/rebase 抹掉）
+// 时整体重记，这是基线异常时文档化的恢复路径。copy（纯文案）修订不调用这里，
+// 保留旧基线。
+func refreezeScopeBaseline(root string, proj Project, old *ScopeBaseline, scope *designScope) *ScopeBaseline {
+	fresh := captureScopeBaseline(root, proj)
+	if old == nil || (old.HeadSHA != "" && !gitCommitExists(root, old.HeadSHA)) {
+		return fresh
+	}
+	merged := &ScopeBaseline{At: fresh.At, HeadSHA: old.HeadSHA}
+	seen := map[string]bool{}
+	for _, d := range old.Dirty {
+		seen[d] = true
+		merged.Dirty = append(merged.Dirty, d)
+	}
+	for _, d := range fresh.Dirty {
+		if seen[d] {
+			continue
+		}
+		if scope != nil && scope.drift(d) {
+			continue // 不匹配新 scope 的越界改动不并入豁免
+		}
+		seen[d] = true
+		merged.Dirty = append(merged.Dirty, d)
+	}
+	sort.Strings(merged.Dirty)
+	return merged
+}
+
+func gitCommitExists(root, sha string) bool {
+	_, err := gitBytes(root, "cat-file", "-e", sha+"^{commit}")
+	return err == nil
+}
+
+// scopeCandidate 是参与范围对照的候选路径：与候选指纹同一套忽略规则，
+// 外加项目配置自身。
+func scopeCandidate(path string, p Project) bool {
+	return !ignoredCandidate(path, p) && path != "lauren.project.json"
 }
 
 // scopeDrift 对照方案 design.scope 声明的范围：方案冻结之后已提交（相对基线
@@ -262,7 +305,7 @@ func (c *Change) scopeDrift(root string, p Project) ([]string, string) {
 	}
 	changed := map[string]bool{}
 	if c.ScopeBaseline.HeadSHA != "" {
-		if _, err := gitBytes(root, "cat-file", "-e", c.ScopeBaseline.HeadSHA+"^{commit}"); err != nil {
+		if !gitCommitExists(root, c.ScopeBaseline.HeadSHA) {
 			return nil, "方案冻结时的基线提交 " + c.ScopeBaseline.HeadSHA + " 已无法解析（可能经过 reset 或 rebase）。用 change revise --stage 制定方案 修订方案重新冻结基线"
 		}
 		head, err := gitOut(root, "rev-parse", "HEAD")
@@ -272,9 +315,21 @@ func (c *Change) scopeDrift(root string, p Project) ([]string, string) {
 				return nil, "无法比较基线提交与当前 HEAD：" + err.Error()
 			}
 			for _, f := range splitPathZ(diff) {
-				if !ignoredCandidate(f, p) && f != "lauren.project.json" {
+				if scopeCandidate(f, p) {
 					changed[f] = true
 				}
+			}
+		}
+	} else if _, err := gitOut(root, "rev-parse", "HEAD"); err == nil {
+		// 空 HEAD 基线（首次提交前冻结）：冻结后的已提交变化就是 HEAD 跟踪的
+		// 全部文件。越界文件已提交也不能漏报。
+		tree, err := gitBytes(root, "ls-tree", "-r", "--name-only", "-z", "HEAD")
+		if err != nil {
+			return nil, "无法读取基线后已提交的文件清单：" + err.Error()
+		}
+		for _, f := range splitPathZ(tree) {
+			if scopeCandidate(f, p) {
+				changed[f] = true
 			}
 		}
 	}
@@ -288,7 +343,7 @@ func (c *Change) scopeDrift(root string, p Project) ([]string, string) {
 	}
 	for _, ent := range entries {
 		f := filepath.ToSlash(ent.path)
-		if ignoredCandidate(f, p) || f == "lauren.project.json" {
+		if !scopeCandidate(f, p) {
 			continue
 		}
 		changed[f] = true

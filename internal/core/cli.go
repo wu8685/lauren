@@ -909,8 +909,9 @@ func (a *app) changeSubmit(args []string) int {
 		revised := st != ch.Stage || ch.artifact(st) != nil
 		ch.addArtifact(st, canon)
 		// 方案冻结：记录候选基线，供 design.scope 对照后续已提交与未提交的变化。
+		// 重交方案按新 scope 重新冻结：只豁免匹配新 scope 的未提交改动。
 		if st == StagePlan && designReviewEnabled(proj) {
-			ch.ScopeBaseline = captureScopeBaseline(root, proj)
+			ch.ScopeBaseline = refreezeScopeBaseline(root, proj, ch.ScopeBaseline, designScopeFromBody(m))
 		}
 		if revised {
 			ch.invalidateEvidence()
