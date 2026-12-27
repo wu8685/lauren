@@ -77,6 +77,26 @@ type Project struct {
 	Defaults     Defaults      `json:"defaults"`
 	Checks       []CheckSpec   `json:"checks"`
 	Requirements []Requirement `json:"requirements"`
+	// DesignReview 是项目级设计审查配置。省略整个字段 = 不启用，
+	// 门禁、提示和视图都不产生，旧项目行为不变。
+	DesignReview *DesignReviewConfig `json:"design_review,omitempty"`
+}
+
+// DesignReviewConfig 是方案阶段设计审查的项目配置。mode=advisory 只提示不阻塞；
+// required 时声明命中 triggers 的高风险新增缺论证不能离开「制定方案」。
+// triggers 是项目自定义的高风险类别词表（如新增持久状态、锁、控制器、共享数据
+// 写入者），CLI 只做结构匹配，不内置领域语义。
+type DesignReviewConfig struct {
+	Mode     string   `json:"mode"`
+	Triggers []string `json:"triggers,omitempty"`
+}
+
+// ScopeBaseline 是方案冻结时记录的候选基线：当时的 HEAD 与未提交改动清单。
+// 之后相对基线的已提交与未提交变化都对照方案 design.scope 声明的范围。
+type ScopeBaseline struct {
+	HeadSHA string    `json:"head_sha,omitempty"`
+	Dirty   []string  `json:"dirty,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 type Defaults struct {
@@ -195,6 +215,9 @@ type Change struct {
 	PlanPending        *PlanProposal      `json:"plan_pending,omitempty"`
 	Revisions          []Revision         `json:"revisions,omitempty"`
 	Reuses             []EvidenceReuse    `json:"evidence_reuses,omitempty"`
+	// ScopeBaseline 是方案冻结时记录的候选基线，供 design.scope 对照。
+	// 旧 Change 没有此字段：只要方案产物没声明 scope，行为与旧版一致。
+	ScopeBaseline *ScopeBaseline `json:"scope_baseline,omitempty"`
 }
 
 // Revision 是一次显式的需求/方案修订。历史产物和证据只读保留；

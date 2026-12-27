@@ -1,0 +1,9 @@
+{"approach":"新增持久操作状态记录","risks":"交错执行状态不一致","prechecks":["unit"],
+ "design":{"additions":[{
+   "kind":"persistent_state","summary":"新增操作状态记录",
+   "existing_responsibilities":"既有 controller 已负责对象生命周期对账，新增状态只记录操作进度，不接管生命周期",
+   "alternatives":["在既有 reconcile 中增加策略分支（最小方案）"],
+   "rationale":"取消窗口需要跨 reconcile 的持久进度，策略分支无法表达",
+   "write_owner":"既有 controller","cleanup_owner":"既有 controller 在终态清理",
+   "migration":"not_required: 无历史数据"}],
+   "scope":{"allow":["src/**","artifacts/**","ops/**"]}}}

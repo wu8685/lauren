@@ -1,0 +1,1 @@
+{"goal":"调整任务停止顺序","acceptance":["取消后资源收敛，不留无 owner 的对象"],"baseline":"虚构的单个 reconcile 控制器"}

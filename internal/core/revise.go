@@ -303,6 +303,9 @@ func (a *app) changeRevise(args []string) int {
 			if err := validateInvariants(m, proj); err != nil {
 				return a.fail(ExitGate, err.Error()), nil
 			}
+			if err := validateDesignReview(m); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
 		}
 		for _, name := range append(append(append([]string{}, badInvalid...), retained...), reusable...) {
 			if !ch.evidenceKnown(name) {
@@ -311,6 +314,11 @@ func (a *app) changeRevise(args []string) int {
 		}
 		supersedes := prev.Revisions[len(prev.Revisions)-1].Hash
 		ch.addArtifact(*stage, canon)
+		// 方案修订即重新冻结候选基线：扩大 design.scope 是漂移的显式处置。
+		// copy（纯文案）修订不重新冻结范围，保留旧基线。
+		if *stage == StagePlan && designReviewEnabled(proj) && (ch.ScopeBaseline == nil || *impact != ImpactCopy) {
+			ch.ScopeBaseline = captureScopeBaseline(root, proj)
+		}
 		now := time.Now().UTC()
 		rev := Revision{
 			ID: newID("v-"), Revision: len(ch.Revisions) + 1, Stage: *stage, Impact: *impact,

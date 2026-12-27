@@ -902,9 +902,16 @@ func (a *app) changeSubmit(args []string) int {
 			if err := validateInvariants(m, proj); err != nil {
 				return a.fail(ExitGate, err.Error()), nil
 			}
+			if err := validateDesignReview(m); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
 		}
 		revised := st != ch.Stage || ch.artifact(st) != nil
 		ch.addArtifact(st, canon)
+		// 方案冻结：记录候选基线，供 design.scope 对照后续已提交与未提交的变化。
+		if st == StagePlan && designReviewEnabled(proj) {
+			ch.ScopeBaseline = captureScopeBaseline(root, proj)
+		}
 		if revised {
 			ch.invalidateEvidence()
 			ch.Stage = st
@@ -2108,6 +2115,15 @@ type redState struct {
 	SkipReason string `json:"skip_reason,omitempty"`
 }
 
+// designReviewView 是 status/next JSON 里的设计审查视图：缺项、范围漂移和
+// 基线异常分别列出。只在项目启用 design_review 时出现。
+type designReviewView struct {
+	Mode             string   `json:"mode"`
+	Gaps             []string `json:"gaps,omitempty"`
+	ScopeDrift       []string `json:"scope_drift,omitempty"`
+	ScopeBaselineErr string   `json:"scope_baseline_error,omitempty"`
+}
+
 type revisionView struct {
 	Revision            int       `json:"revision"`
 	Stage               string    `json:"stage"`
@@ -2181,6 +2197,7 @@ type statusPayload struct {
 	ACCoverage      []acView          `json:"ac_coverage,omitempty"`
 	Workspace       *workspaceView    `json:"workspace,omitempty"`
 	PlanView        *planView         `json:"plan_view,omitempty"`
+	DesignReview    *designReviewView `json:"design_review,omitempty"`
 	History         []Event           `json:"history,omitempty"`
 	Trust           string            `json:"trust,omitempty"`
 }
@@ -2194,6 +2211,18 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 		Trust:      trustNote,
 		Workspace:  workspaceViewOf(root),
 		PlanView:   describePlan(root, ch, proj, fp),
+	}
+	if designReviewEnabled(proj) {
+		drv := &designReviewView{Mode: proj.DesignReview.Mode}
+		if body, ok := ch.latestBody(StagePlan); ok {
+			drv.Gaps = designReviewGaps(body, proj)
+		}
+		if drift, baseErr := ch.scopeDrift(root, proj); baseErr != "" {
+			drv.ScopeBaselineErr = baseErr
+		} else {
+			drv.ScopeDrift = drift
+		}
+		p.DesignReview = drv
 	}
 	if rev := ch.latestRevision(); rev != nil {
 		p.Revision = &revisionView{
