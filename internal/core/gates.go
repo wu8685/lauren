@@ -325,6 +325,14 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 				return "", gaps
 			}
 		}
+		// required 模式下，声明为必保的行为缺有效基线不能离开方案阶段。
+		// advisory 只在 next/status 提示。事后补跑精确旧版本可以满足，
+		// 但永远标 retrospective，不伪造开发前记录。
+		if baselineEnabled(p) && p.BehaviorBaseline.Mode == BaselineRequired {
+			if gaps := c.baselineGaps(p); len(gaps) > 0 {
+				return "", gaps
+			}
+		}
 		return StageBuild, nil
 	case StageBuild:
 		if why := c.revisionBarrier(StageBuild); why != "" {
@@ -345,6 +353,13 @@ func (c *Change) gate(root string, p Project, fp Fingerprint, libs []*LibraryPro
 		}
 		if fp.Kind != "ok" {
 			return "", []string{fp.Note}
+		}
+		// 方案声明了 compat.behaviors 时，必保行为要有当前 generation、当前
+		// 候选指纹下的对照结论。对照是方案自己声明「必须保持」的事实核对，
+		// 不受 mode 软化（同 scope 漂移）：回归、契约失效、环境阻塞、未判断的
+		// 异因失败和标记有误的 fixed 都阻塞。
+		if gaps := c.baselineComparisonGaps(p, fp); len(gaps) > 0 {
+			return "", gaps
 		}
 		if !hasRequiredCheck(c.checks(p), GateSelf) {
 			return "", []string{"没有配置必过的自验检查。空检查配置不能通过实现与自验"}
@@ -626,6 +641,24 @@ func nextActions(root string, c *Change, p Project, fp Fingerprint, libs []*Libr
 				for _, f := range drift {
 					n = append(n, "处置范围漂移："+f+"（回退改动，或修订方案扩大 design.scope 声明）")
 				}
+			}
+		}
+	}
+	// 点名行为基线的具体缺口：缺基线（plan）与对照缺口（build）。
+	// advisory 模式的提示不冒充强制门禁：只列项，不影响推进。
+	if baselineEnabled(p) {
+		if c.Stage == StagePlan {
+			hint := "补齐行为基线："
+			if p.BehaviorBaseline.Mode == BaselineAdvisory {
+				hint = "行为基线缺项（advisory，不阻塞）："
+			}
+			for _, gap := range c.baselineGaps(p) {
+				n = append(n, hint+gap)
+			}
+		}
+		if c.Stage == StageBuild {
+			for _, gap := range c.baselineComparisonGaps(p, fp) {
+				n = append(n, "处置基线对照："+gap)
 			}
 		}
 	}

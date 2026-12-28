@@ -372,6 +372,13 @@ func (p Project) validate() error {
 			seen[tr] = true
 		}
 	}
+	if p.BehaviorBaseline != nil {
+		switch p.BehaviorBaseline.Mode {
+		case BaselineRequired, BaselineAdvisory:
+		default:
+			return fmt.Errorf("behavior_baseline.mode 只能是 required 或 advisory")
+		}
+	}
 	for _, ch := range p.Checks {
 		switch ch.Gate {
 		case GateSelf, GateAcceptance, GateRelease:
