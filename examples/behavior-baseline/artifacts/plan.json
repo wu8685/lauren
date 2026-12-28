@@ -1,0 +1,1 @@
+{"approach":"在既有 reconcile 增加新策略分支","risks":"默认策略路径不变","prechecks":["unit"],"compat":{"behaviors":[{"id":"default-cancel","disposition":"must_preserve","check":"unit","selector":"cancel/default","note":"默认策略中途取消的收敛行为"},{"id":"new-policy-cancel","disposition":"changed","check":"unit","selector":"cancel/new-policy","note":"新策略取消语义明确改变"}]}}

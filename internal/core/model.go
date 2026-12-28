@@ -50,6 +50,40 @@ const (
 	CleanupCompleted   = "completed"
 	CleanupNotRequired = "not_required"
 	CleanupBlocked     = "blocked"
+
+	// 行为基线的项目配置模式。required 时声明为必保的行为缺有效基线不能离开
+	// 「制定方案」；advisory 只提示。两种 mode 的对照回归都阻塞——
+	// 那是方案自己声明「必须保持」的事实核对，不被提示级软化。
+	BaselineRequired = "required"
+	BaselineAdvisory = "advisory"
+
+	// 行为条目的处置分类：必须保持、明确改变、已知缺陷。
+	DispositionMustPreserve = "must_preserve"
+	DispositionChanged      = "changed"
+	DispositionKnownDefect  = "known_defect"
+
+	// 基线来源。provenance 由 CLI 从变更阶段与 --ref 推导，没有参数可以事后
+	// 把记录标成开发前：接手已有代码补跑精确旧版本恒为 retrospective。
+	ProvenancePreimplementation = "preimplementation"
+	ProvenanceRetrospective     = "retrospective"
+
+	// 基线运行结果。error（未产出契约）、environment_blocked 与 all_skipped
+	// 都不能充当必保行为的有效基线；pass 与 fail 都是真实执行过的事实。
+	BaselineResultPass       = "pass"
+	BaselineResultFail       = "fail"
+	BaselineResultAllSkipped = "all_skipped"
+	BaselineResultEnvBlocked = "environment_blocked"
+	BaselineResultError      = "error"
+
+	// 对照分类。invalid 是契约失效端态（选择器改变、用例缺失、全 skip、
+	// 摘要变化），不得报兼容通过；compatible 与五种结果并列。
+	CompareCompatible = "compatible"
+	CompareRegression = "regression"
+	CompareHistorical = "historical_same_signature"
+	CompareDivergent  = "unclassified_divergent_failure"
+	CompareEnvBlocked = "environment_blocked"
+	CompareFixed      = "fixed"
+	CompareInvalid    = "invalid"
 )
 
 var StageOrder = []string{StageDemand, StagePlan, StageBuild, StageAccept, StageRelease, StageRetro}
@@ -80,6 +114,15 @@ type Project struct {
 	// DesignReview 是项目级设计审查配置。省略整个字段 = 不启用，
 	// 门禁、提示和视图都不产生，旧项目行为不变。
 	DesignReview *DesignReviewConfig `json:"design_review,omitempty"`
+	// BehaviorBaseline 是项目级行为基线配置。省略整个字段 = 不启用：
+	// 门禁、提示和视图都不产生，旧项目配置与历史 Change 行为不变。
+	BehaviorBaseline *BehaviorBaselineConfig `json:"behavior_baseline,omitempty"`
+}
+
+// BehaviorBaselineConfig 是行为基线的项目配置。mode=advisory 只提示缺基线；
+// required 时声明为必保的行为缺有效基线不能离开「制定方案」。
+type BehaviorBaselineConfig struct {
+	Mode string `json:"mode"`
 }
 
 // DesignReviewConfig 是方案阶段设计审查的项目配置。mode=advisory 只提示不阻塞；
@@ -218,6 +261,77 @@ type Change struct {
 	// ScopeBaseline 是方案冻结时记录的候选基线，供 design.scope 对照。
 	// 旧 Change 没有此字段：只要方案产物没声明 scope，行为与旧版一致。
 	ScopeBaseline *ScopeBaseline `json:"scope_baseline,omitempty"`
+	// Baselines / Comparisons / BaselineJudgments 是行为基线证据：
+	// 基线运行、候选对照结论和异因失败的人工判断。旧 Change 没有这些字段，
+	// 只要方案产物没声明 compat.behaviors，行为与旧版一致。
+	Baselines         []BaselineRecord     `json:"baselines,omitempty"`
+	Comparisons       []BaselineComparison `json:"comparisons,omitempty"`
+	BaselineJudgments []BaselineJudgment   `json:"baseline_judgments,omitempty"`
+}
+
+// BaselineCase 是基线或对照运行记录的一条实际执行用例。Signature 是脚本对
+// 归一化失败输出的哈希，CLI 原样记录、只比对相等性，不理解语义。
+type BaselineCase struct {
+	ID        string `json:"id"`
+	Status    string `json:"status"` // pass、fail、skip
+	Signature string `json:"signature,omitempty"`
+}
+
+// BaselineRecord 是一次行为基线运行：基线 SHA、测试内容摘要、选择器、环境、
+// 实际执行用例、命令和结果。provenance 由 CLI 从变更阶段与 --ref 推导，
+// 事后补跑精确旧版本恒为 retrospective，不能冒充开发前记录。
+type BaselineRecord struct {
+	ID                 string         `json:"id"`
+	Behavior           string         `json:"behavior"`
+	Check              string         `json:"check"`
+	Selector           string         `json:"selector"`
+	TestDigest         string         `json:"test_digest,omitempty"`
+	Cases              []BaselineCase `json:"cases,omitempty"`
+	Argv               []string       `json:"argv"`
+	Environment        string         `json:"environment"`
+	BaselineSHA        string         `json:"baseline_sha"`
+	CandidateHead      string         `json:"candidate_head,omitempty"`
+	Provenance         string         `json:"provenance"`
+	RecordedStage      string         `json:"recorded_stage"`
+	Result             string         `json:"result"`
+	Note               string         `json:"note,omitempty"`
+	SourceKind         string         `json:"source_kind"`
+	SourceVerified     bool           `json:"source_verified"`
+	EvidenceGeneration int            `json:"evidence_generation"`
+	LogPath            string         `json:"log_path,omitempty"`
+	LogDigest          string         `json:"log_digest,omitempty"`
+	At                 time.Time      `json:"at"`
+}
+
+// BaselineComparison 是一次候选对照结论：与哪条基线、按同一测试契约分类、
+// 绑候选指纹和 validation generation。旧对照只读保留，替换基线或测试后
+// 旧对照失效，新对照绑新契约。
+type BaselineComparison struct {
+	ID                 string         `json:"id"`
+	Behavior           string         `json:"behavior"`
+	Baseline           string         `json:"baseline"`
+	Classification     string         `json:"classification"`
+	Reason             string         `json:"reason,omitempty"`
+	Cases              []BaselineCase `json:"cases,omitempty"`
+	Fingerprint        string         `json:"fingerprint"`
+	EvidenceGeneration int            `json:"evidence_generation"`
+	LogPath            string         `json:"log_path,omitempty"`
+	LogDigest          string         `json:"log_digest,omitempty"`
+	At                 time.Time      `json:"at"`
+}
+
+// BaselineJudgment 是对一次异因失败对照的人工判断。同名失败不足以认定历史
+// 问题；签名也不足时，判断必须显式记录理由，并绑对照 ID、候选指纹和
+// validation generation——任一变化后不再生效（与 ACWaiver 同一语义）。
+type BaselineJudgment struct {
+	ID          string    `json:"id"`
+	Comparison  string    `json:"comparison"`
+	Behavior    string    `json:"behavior"`
+	Verdict     string    `json:"verdict"`
+	Reason      string    `json:"reason"`
+	Fingerprint string    `json:"fingerprint"`
+	Generation  int       `json:"generation"`
+	At          time.Time `json:"at"`
 }
 
 // Revision 是一次显式的需求/方案修订。历史产物和证据只读保留；
@@ -253,6 +367,11 @@ type EvidenceReuse struct {
 	Generation   int       `json:"generation"`
 	CatalogHash  string    `json:"catalog_hash,omitempty"`
 	At           time.Time `json:"at"`
+	// Baselines 是被复用到当前 generation 的行为基线记录 ID。修订声明
+	// --reuse 的行为名在复核授权时解析成这组。对照结论与人工判断绑候选
+	// 指纹，修订必然触碰产物文件（计入指纹），因此不存在跨代复用——
+	// 只有基线（绑旧版本，不绑候选指纹）可以跨代复用。
+	Baselines []string `json:"baselines,omitempty"`
 }
 
 type CheckPlan struct {

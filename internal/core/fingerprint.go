@@ -83,15 +83,17 @@ func fingerprint(root string, proj Project) Fingerprint {
 
 func catalogBytes(proj Project) []byte {
 	payload := struct {
-		CheckTimeoutSeconds int64               `json:"check_timeout_seconds"`
-		Checks              []CheckSpec         `json:"checks"`
-		Requirements        []Requirement       `json:"requirements"`
-		DesignReview        *DesignReviewConfig `json:"design_review,omitempty"`
+		CheckTimeoutSeconds int64                   `json:"check_timeout_seconds"`
+		Checks              []CheckSpec             `json:"checks"`
+		Requirements        []Requirement           `json:"requirements"`
+		DesignReview        *DesignReviewConfig     `json:"design_review,omitempty"`
+		BehaviorBaseline    *BehaviorBaselineConfig `json:"behavior_baseline,omitempty"`
 	}{
 		CheckTimeoutSeconds: proj.projectTimeoutSeconds(),
 		Checks:              proj.Checks,
 		Requirements:        proj.Requirements,
 		DesignReview:        proj.DesignReview,
+		BehaviorBaseline:    proj.BehaviorBaseline,
 	}
 	b, _ := json.Marshal(payload)
 	return b

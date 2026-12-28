@@ -156,6 +156,12 @@ func (c *Change) evidenceKnown(name string) bool {
 			return true
 		}
 	}
+	// 行为基线按行为名追溯：复核复用授权解析成具体的基线记录 ID。
+	for i := range c.Baselines {
+		if c.Baselines[i].Behavior == name {
+			return true
+		}
+	}
 	return false
 }
 
@@ -306,10 +312,13 @@ func (a *app) changeRevise(args []string) int {
 			if err := validateDesignReview(m); err != nil {
 				return a.fail(ExitGate, err.Error()), nil
 			}
+			if err := validateCompat(m, proj); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
 		}
 		for _, name := range append(append(append([]string{}, badInvalid...), retained...), reusable...) {
 			if !ch.evidenceKnown(name) {
-				return a.fail(ExitUsage, "证据 "+name+" 不存在。处置只接受检查名或 QA 报告的要求 ID，不是自由文本"), nil
+				return a.fail(ExitUsage, "证据 "+name+" 不存在。处置只接受检查名、QA 报告的要求 ID 或行为基线的行为名，不是自由文本"), nil
 			}
 		}
 		supersedes := prev.Revisions[len(prev.Revisions)-1].Hash
@@ -414,7 +423,13 @@ func (a *app) changeEvidence(args []string) int {
 				break
 			}
 		}
-		if len(ru.Runs) == 0 && len(ru.Requirements) == 0 {
+		// 行为基线证据按行为名解析：旧 generation 的基线记录复用到当前代。
+		for i := range ch.Baselines {
+			if ch.Baselines[i].Behavior == *name && ch.Baselines[i].EvidenceGeneration < ch.EvidenceGeneration {
+				ru.Baselines = append(ru.Baselines, ch.Baselines[i].ID)
+			}
+		}
+		if len(ru.Runs) == 0 && len(ru.Requirements) == 0 && len(ru.Baselines) == 0 {
 			return a.fail(ExitGate, "没有名为 "+*name+" 的旧 generation 证据可复用"), nil
 		}
 		ch.Reuses = append(ch.Reuses, ru)

@@ -183,7 +183,7 @@ func ensureGitignore(root string) error {
 
 func (a *app) cmdChange(args []string) int {
 	if len(args) == 0 {
-		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|delivery|red|plan|evidence")
+		return a.fail(ExitUsage, "用法：lauren change create|submit|revise|advance|rollback|block|resume|cancel|accept|declare-version|policy|integration|release|problem|report|ac|env|delivery|red|plan|evidence|baseline")
 	}
 	switch args[0] {
 	case "create":
@@ -226,6 +226,8 @@ func (a *app) cmdChange(args []string) int {
 		return a.changeDelivery(args[1:])
 	case "red":
 		return a.changeRed(args[1:])
+	case "baseline":
+		return a.changeBaseline(args[1:])
 	case "plan":
 		return a.changePlan(args[1:])
 	case "stage", "pass":
@@ -612,6 +614,303 @@ func (a *app) changeRed(args []string) int {
 	})
 }
 
+// changeBaseline 是行为基线的三个子命令：run（记录基线）、compare（候选对照）、
+// judge（异因失败的人工判断）。时机与来源由 CLI 从变更阶段与 --ref 推导，
+// 没有参数可以事后把记录标成开发前；不 reset、不 checkout 开发者工作区。
+func (a *app) changeBaseline(args []string) int {
+	if len(args) == 0 {
+		return a.fail(ExitUsage, "用法：lauren change baseline run|compare|judge")
+	}
+	switch args[0] {
+	case "run":
+		return a.baselineRun(args[1:])
+	case "compare":
+		return a.baselineCompare(args[1:])
+	case "judge":
+		return a.baselineJudge(args[1:])
+	default:
+		return a.fail(ExitUsage, "未知 change baseline 子命令 "+args[0])
+	}
+}
+
+// baselineTarget 解析 --behavior 指向的行为声明与检查规格。
+func (a *app) baselineTarget(ch *Change, proj Project, behaviorID string) (*compatBehavior, *CheckSpec, string) {
+	behaviors := ch.compatBehaviors()
+	if len(behaviors) == 0 {
+		return nil, nil, "方案没有声明 compat.behaviors。在方案产物里声明需要兼容验证的行为"
+	}
+	b := findBehavior(behaviors, behaviorID)
+	if b == nil {
+		return nil, nil, "方案 compat.behaviors 里没有行为 " + behaviorID
+	}
+	spec := lookupCheck(ch.checks(proj), b.Check)
+	if spec == nil {
+		return nil, nil, "行为 " + behaviorID + " 指向的检查 " + b.Check + " 不在这次变更的计划里"
+	}
+	return b, spec, ""
+}
+
+func (a *app) baselineRun(args []string) int {
+	fs := flag.NewFlagSet("baseline run", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	behaviorID := fs.String("behavior", "", "")
+	ref := fs.String("ref", "", "对精确旧版本补跑（标为事后对照）")
+	source := fs.String("source", "self", "self、declared 或 external")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*behaviorID) == "" {
+		return a.fail(ExitUsage, "需要 --behavior")
+	}
+	switch *source {
+	case "self", "declared", "external":
+	default:
+		return a.fail(ExitUsage, "--source 只能是 self、declared 或 external")
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	cid, err := resolveChangeID(root, *id, true)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	if err := WithChange(root, cid, func(ch *Change) error {
+		ch.syncCatalog(proj)
+		return nil
+	}); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	ch0, err := readChange(root, cid)
+	if err != nil || ch0 == nil {
+		return a.fail(ExitUsage, "找不到变更")
+	}
+	if ch0.Status != StatusActive {
+		return a.fail(ExitGate, "只有进行中的变更可以记录行为基线")
+	}
+	behavior, spec, why := a.baselineTarget(ch0, proj, *behaviorID)
+	if why != "" {
+		return a.fail(ExitGate, why)
+	}
+	// provenance 由变更阶段与 --ref 推导：实现前在当前工作区记录
+	// preimplementation；进入实现后只能 --ref 对精确旧版本补跑，恒为
+	// retrospective。没有参数可以事后把记录标成开发前。
+	runDir := root
+	provenance := ProvenancePreimplementation
+	baselineSHA := ""
+	recID := newID("bl-")
+	if *ref == "" {
+		if ch0.Stage != StageDemand && ch0.Stage != StagePlan {
+			return a.fail(ExitGate, "变更已进入「"+ch0.Stage+"」。不带 --ref 的基线只能在实现前（明确需求/制定方案）记录；用 --ref <sha> 对精确旧版本补跑（将标为事后对照）")
+		}
+		head, err := gitOut(root, "rev-parse", "HEAD")
+		if err != nil {
+			return a.fail(ExitCheck, "无法解析当前 HEAD，基线必须记录精确版本："+err.Error())
+		}
+		baselineSHA = strings.TrimSpace(head)
+	} else {
+		provenance = ProvenanceRetrospective
+		sha, err := gitOut(root, "rev-parse", "--verify", *ref+"^{commit}")
+		if err != nil {
+			return a.fail(ExitCheck, "基线引用 "+*ref+" 无法解析为提交，无法运行的原因已说明，不记为通过")
+		}
+		baselineSHA = strings.TrimSpace(sha)
+		// 隔离检出：不 reset、不 checkout 开发者工作区。
+		runDir = filepath.Join(root, ".lauren", "runtime", "baseline-"+recID)
+		if out, err := gitBytes(root, "worktree", "add", "--detach", runDir, baselineSHA); err != nil {
+			return a.fail(ExitCheck, "无法为基线建隔离检出："+strings.TrimSpace(string(out)))
+		}
+	}
+	cap, logPath, logDigest := runBaselineScript(root, runDir, cid, proj, *spec, behavior.Selector)
+	result, note := baselineResultOf(cap)
+	fp := fingerprint(root, ch0.projectView(proj))
+	rec := BaselineRecord{
+		ID: recID, Behavior: behavior.ID, Check: spec.Name, Selector: cap.selector,
+		TestDigest: cap.testDigest, Cases: cap.cases, Argv: append([]string{}, spec.Argv...),
+		Environment: ch0.Policy.Environment, BaselineSHA: baselineSHA, CandidateHead: fp.Head,
+		Provenance: provenance, RecordedStage: ch0.Stage, Result: result, Note: note,
+		SourceKind: *source, SourceVerified: false, EvidenceGeneration: ch0.EvidenceGeneration,
+		LogPath: logPath, LogDigest: logDigest, At: time.Now().UTC(),
+	}
+	code := ExitOK
+	switch result {
+	case BaselineResultError:
+		code = ExitCheck
+	case BaselineResultEnvBlocked:
+		code = ExitBlocked
+	}
+	err = WithChange(root, cid, func(ch *Change) error {
+		ch.Baselines = append(ch.Baselines, rec)
+		ch.History = append(ch.History, Event{At: rec.At, Kind: "baseline", Message: "行为 " + rec.Behavior + " 基线 " + rec.Result + "（" + rec.Provenance + " @ " + shortSHA(rec.BaselineSHA) + "）"})
+		return nil
+	})
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(cid, func(ch *Change, p Project, fp2 Fingerprint) (int, any) {
+		return code, a.payload(root, "change baseline run", ch, p, fp2)
+	})
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func (a *app) baselineCompare(args []string) int {
+	fs := flag.NewFlagSet("baseline compare", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	behaviorID := fs.String("behavior", "", "只对照指定行为，缺省对照全部声明行为")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	root, err := a.projectRoot()
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	proj, err := loadProject(root)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	cid, err := resolveChangeID(root, *id, true)
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	if err := WithChange(root, cid, func(ch *Change) error {
+		ch.syncCatalog(proj)
+		return nil
+	}); err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	ch0, err := readChange(root, cid)
+	if err != nil || ch0 == nil {
+		return a.fail(ExitUsage, "找不到变更")
+	}
+	if ch0.Status != StatusActive {
+		return a.fail(ExitGate, "只有进行中的变更可以做行为对照")
+	}
+	behaviors := ch0.compatBehaviors()
+	if len(behaviors) == 0 {
+		return a.fail(ExitGate, "方案没有声明 compat.behaviors。在方案产物里声明需要兼容验证的行为")
+	}
+	var targets []compatBehavior
+	if *behaviorID != "" {
+		b := findBehavior(behaviors, *behaviorID)
+		if b == nil {
+			return a.fail(ExitUsage, "方案 compat.behaviors 里没有行为 "+*behaviorID)
+		}
+		targets = append(targets, *b)
+	} else {
+		targets = behaviors
+	}
+	fp := fingerprint(root, ch0.projectView(proj))
+	var comparisons []BaselineComparison
+	for _, behavior := range targets {
+		spec := lookupCheck(ch0.checks(proj), behavior.Check)
+		if spec == nil {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 指向的检查 "+behavior.Check+" 不在这次变更的计划里")
+		}
+		base := ch0.latestBaseline(behavior.ID)
+		if base == nil {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 没有基线记录。先 change baseline run --behavior "+behavior.ID)
+		}
+		if !ch0.baselineUsable(base) {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 的基线已在修订后失效。重新 change baseline run --behavior "+behavior.ID+"，或由所有者用 change evidence reuse 复核复用")
+		}
+		if !baselineExecuted(base.Result) {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 的基线结果是 "+base.Result+"，不能用于对照。说明原因后重新 change baseline run --behavior "+behavior.ID)
+		}
+		cap, logPath, logDigest := runBaselineScript(root, root, cid, proj, *spec, behavior.Selector)
+		classification, reason := classifyComparison(base, cap)
+		comparisons = append(comparisons, BaselineComparison{
+			ID: newID("cmp-"), Behavior: behavior.ID, Baseline: base.ID,
+			Classification: classification, Reason: reason, Cases: cap.cases,
+			Fingerprint: fp.Hash, EvidenceGeneration: ch0.EvidenceGeneration,
+			LogPath: logPath, LogDigest: logDigest, At: time.Now().UTC(),
+		})
+	}
+	code := ExitOK
+	err = WithChange(root, cid, func(ch *Change) error {
+		for _, cmp := range comparisons {
+			ch.Comparisons = append(ch.Comparisons, cmp)
+			ch.History = append(ch.History, Event{At: cmp.At, Kind: "baseline-compare", Message: "行为 " + cmp.Behavior + " 对照 " + cmp.Classification})
+			// 必保行为的阻塞性分类以非零退出码呈现；changed/known_defect 只留记录。
+			if behavior := findBehavior(targets, cmp.Behavior); behavior != nil && behavior.Disposition == DispositionMustPreserve {
+				switch cmp.Classification {
+				case CompareCompatible, CompareHistorical:
+				default:
+					code = ExitCheck
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return a.fail(ExitUsage, err.Error())
+	}
+	return a.withChange(cid, func(ch *Change, p Project, fp2 Fingerprint) (int, any) {
+		return code, a.payload(root, "change baseline compare", ch, p, fp2)
+	})
+}
+
+func (a *app) baselineJudge(args []string) int {
+	fs := flag.NewFlagSet("baseline judge", flag.ContinueOnError)
+	fs.SetOutput(a.err)
+	id := fs.String("id", "", "")
+	behaviorID := fs.String("behavior", "", "")
+	verdict := fs.String("verdict", "", "目前只支持 historical")
+	reason := fs.String("reason", "", "")
+	owner := fs.Bool("owner-confirmed", false, "所有者本人确认。agent 不得自行加上这个参数")
+	if err := fs.Parse(args); err != nil {
+		return ExitUsage
+	}
+	if strings.TrimSpace(*behaviorID) == "" || strings.TrimSpace(*reason) == "" {
+		return a.fail(ExitUsage, "人工判断需要 --behavior 和 --reason")
+	}
+	if *verdict != "historical" {
+		return a.fail(ExitUsage, "--verdict 目前只支持 historical：把异因失败判为历史问题")
+	}
+	if !*owner {
+		return a.fail(ExitUsage, "人工判断需要 --owner-confirmed。agent 不得自己加上这个参数，要请所有者执行")
+	}
+	root, _ := a.projectRoot()
+	return a.withChange(*id, func(ch *Change, proj Project, fp Fingerprint) (int, any) {
+		if ch.Status != StatusActive {
+			return a.fail(ExitGate, "只有进行中的变更可以记录人工判断"), nil
+		}
+		behavior, _, why := a.baselineTarget(ch, proj, *behaviorID)
+		if why != "" {
+			return a.fail(ExitGate, why), nil
+		}
+		cmp := ch.latestComparison(behavior.ID)
+		if cmp == nil {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 还没有对照结论。先 change baseline compare"), nil
+		}
+		if cmp.EvidenceGeneration != ch.EvidenceGeneration || cmp.Fingerprint != fp.Hash {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 的对照结论已过期。重新 change baseline compare 后再判断"), nil
+		}
+		if cmp.Classification != CompareDivergent {
+			return a.fail(ExitGate, "行为 "+behavior.ID+" 的对照分类是 "+cmp.Classification+"，只有异因失败（"+CompareDivergent+"）需要人工判断"), nil
+		}
+		j := BaselineJudgment{
+			ID: newID("bj-"), Comparison: cmp.ID, Behavior: behavior.ID, Verdict: *verdict,
+			Reason: strings.TrimSpace(*reason), Fingerprint: fp.Hash, Generation: ch.EvidenceGeneration,
+			At: time.Now().UTC(),
+		}
+		ch.BaselineJudgments = append(ch.BaselineJudgments, j)
+		ch.History = append(ch.History, Event{At: j.At, Kind: "baseline-judge", Message: "行为 " + j.Behavior + " 异因失败判为 historical：" + j.Reason})
+		return ExitOK, a.payload(root, "change baseline judge", ch, proj, fp)
+	})
+}
+
 func (a *app) withChange(id string, fn func(*Change, Project, Fingerprint) (int, any)) int {
 	root, err := a.projectRoot()
 	if err != nil {
@@ -903,6 +1202,9 @@ func (a *app) changeSubmit(args []string) int {
 				return a.fail(ExitGate, err.Error()), nil
 			}
 			if err := validateDesignReview(m); err != nil {
+				return a.fail(ExitGate, err.Error()), nil
+			}
+			if err := validateCompat(m, proj); err != nil {
 				return a.fail(ExitGate, err.Error()), nil
 			}
 		}
@@ -2125,6 +2427,47 @@ type designReviewView struct {
 	ScopeBaselineErr string   `json:"scope_baseline_error,omitempty"`
 }
 
+// behaviorBaselineView 是 status/next JSON 里的行为基线视图：逐行为列出
+// disposition、基线 provenance 与 SHA、对照分类和待办缺口。
+// 只在项目启用 behavior_baseline 时出现。
+type behaviorBaselineView struct {
+	Mode      string                 `json:"mode"`
+	Behaviors []baselineBehaviorView `json:"behaviors,omitempty"`
+}
+
+type baselineBehaviorView struct {
+	ID          string                  `json:"id"`
+	Disposition string                  `json:"disposition"`
+	Check       string                  `json:"check"`
+	Selector    string                  `json:"selector"`
+	Baseline    *baselineRecordView     `json:"baseline,omitempty"`
+	Comparison  *baselineComparisonView `json:"comparison,omitempty"`
+	Gaps        []string                `json:"gaps,omitempty"`
+}
+
+type baselineRecordView struct {
+	ID            string    `json:"id"`
+	Provenance    string    `json:"provenance"`
+	RecordedStage string    `json:"recorded_stage"`
+	BaselineSHA   string    `json:"baseline_sha"`
+	Result        string    `json:"result"`
+	Selector      string    `json:"selector"`
+	TestDigest    string    `json:"test_digest,omitempty"`
+	Valid         bool      `json:"valid"`
+	Note          string    `json:"note,omitempty"`
+	Generation    int       `json:"generation"`
+	At            time.Time `json:"at"`
+}
+
+type baselineComparisonView struct {
+	ID             string    `json:"id"`
+	Classification string    `json:"classification"`
+	Reason         string    `json:"reason,omitempty"`
+	Judged         bool      `json:"judged,omitempty"`
+	Generation     int       `json:"generation"`
+	At             time.Time `json:"at"`
+}
+
 type revisionView struct {
 	Revision            int       `json:"revision"`
 	Stage               string    `json:"stage"`
@@ -2199,8 +2542,10 @@ type statusPayload struct {
 	Workspace       *workspaceView    `json:"workspace,omitempty"`
 	PlanView        *planView         `json:"plan_view,omitempty"`
 	DesignReview    *designReviewView `json:"design_review,omitempty"`
-	History         []Event           `json:"history,omitempty"`
-	Trust           string            `json:"trust,omitempty"`
+	// BehaviorBaseline 是行为基线视图，只在项目启用 behavior_baseline 时出现。
+	BehaviorBaseline *behaviorBaselineView `json:"behavior_baseline,omitempty"`
+	History          []Event               `json:"history,omitempty"`
+	Trust            string                `json:"trust,omitempty"`
 }
 
 func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint) statusPayload {
@@ -2224,6 +2569,34 @@ func (a *app) payload(root, cmd string, ch *Change, proj Project, fp Fingerprint
 			drv.ScopeDrift = drift
 		}
 		p.DesignReview = drv
+	}
+	if baselineEnabled(proj) {
+		bbv := &behaviorBaselineView{Mode: proj.BehaviorBaseline.Mode}
+		for _, b := range ch.compatBehaviors() {
+			bv := baselineBehaviorView{ID: b.ID, Disposition: b.Disposition, Check: b.Check, Selector: b.Selector}
+			if rec := ch.latestBaseline(b.ID); rec != nil {
+				bv.Baseline = &baselineRecordView{
+					ID: rec.ID, Provenance: rec.Provenance, RecordedStage: rec.RecordedStage,
+					BaselineSHA: rec.BaselineSHA, Result: rec.Result, Selector: rec.Selector,
+					TestDigest: rec.TestDigest, Valid: baselineExecuted(rec.Result) && ch.baselineUsable(rec),
+					Note: rec.Note, Generation: rec.EvidenceGeneration, At: rec.At,
+				}
+			}
+			if cmp := ch.latestComparison(b.ID); cmp != nil {
+				bv.Comparison = &baselineComparisonView{
+					ID: cmp.ID, Classification: cmp.Classification, Reason: cmp.Reason,
+					Judged: ch.judgmentValid(cmp, fp), Generation: cmp.EvidenceGeneration, At: cmp.At,
+				}
+			}
+			if gap := ch.baselineGapFor(b); gap != "" {
+				bv.Gaps = append(bv.Gaps, gap)
+			}
+			if gap := ch.comparisonGapFor(b, fp); gap != "" && ch.Stage != StagePlan && ch.Stage != StageDemand {
+				bv.Gaps = append(bv.Gaps, gap)
+			}
+			bbv.Behaviors = append(bbv.Behaviors, bv)
+		}
+		p.BehaviorBaseline = bbv
 	}
 	if rev := ch.latestRevision(); rev != nil {
 		p.Revision = &revisionView{
